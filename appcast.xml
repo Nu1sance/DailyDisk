@@ -3,6 +3,15 @@
     <channel>
         <title>DailyDisk</title>
         <item>
+            <title>0.2.12</title>
+            <pubDate>Thu, 17 Dec 2026 20:53:24 +0800</pubDate>
+            <sparkle:version>27</sparkle:version>
+            <sparkle:shortVersionString>0.2.12</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Nu1sance/DailyDisk/releases/download/v0.2.12/DailyDisk-0.2.12-27-arm64.zip" length="7594560" type="application/octet-stream" sparkle:edSignature="/55CiHDS6qPWqj8n3viLrUMRkegv3mP/KmqFHyreSRAjum+mNzAyXdQGhI2JrWU3C9VOq/n6gepM9Hx2fCw+Cw==" />
+        </item>
+        <item>
             <title>0.2.11</title>
             <pubDate>Fri, 06 Nov 2026 10:27:33 +0800</pubDate>
             <sparkle:version>26</sparkle:version>
