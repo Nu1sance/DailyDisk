@@ -58,6 +58,7 @@ public actor IncrementalInventoryMutator {
         observer: any ScanWorkObserving
     ) async throws -> InventoryMutationResult {
         let observer = EventReplayGuard.observing(observer)
+        let inventory = try await InventoryIdentity(volume: volume, deviceID: store.inventoryDeviceID(for: volume))
         var assessment = EventTrustAssessment(trust: .trusted)
         var affected = 0
         var affectedEventPaths: Set<RelativePath> = []
@@ -103,7 +104,8 @@ public actor IncrementalInventoryMutator {
                 if event.flags.contains(.mustScanSubdirectories) { repairedSubtreeRequirements += 1 }
                 continue
             }
-            let current: InventoryRecord? = if case .record(let record) = readResult { record } else { nil }
+            let current: InventoryRecord? =
+                if case .record(let record) = readResult { try inventory.record(record) } else { nil }
 
             // Coalesced flags describe a path's history, not a single operation.
             // Missing endpoints and single-link replacements can be reconciled
@@ -203,6 +205,7 @@ public actor IncrementalInventoryMutator {
                     !event.flags.contains(.isLastHardLink)
                 {
                     try await refreshSurvivingHardLink(
+                        inventory: inventory,
                         identity: previous.object.identity,
                         removedPath: event.path,
                         volume: volume,
@@ -226,7 +229,10 @@ public actor IncrementalInventoryMutator {
                     root: event.path, target: target, for: runID, observer: observer
                 ) { consume in
                     let result = try await self.subtreeScanner.scanSubtree(
-                        volume: volume, root: event.path, runID: runID, observer: observer, consume: consume)
+                        volume: volume, root: event.path, runID: runID, observer: observer
+                    ) { batch in
+                        try await consume(inventory.batch(batch))
+                    }
                     // An unreadable replacement must not inherit the old directory's children.
                     if directoryIdentityChanged && result.coverage.unreadablePathCount > 0 {
                         throw IncrementalMutationError.incompleteSubtree
@@ -270,6 +276,7 @@ public actor IncrementalInventoryMutator {
     }
 
     private func refreshSurvivingHardLink(
+        inventory: InventoryIdentity,
         identity: FileIdentity,
         removedPath: RelativePath,
         volume: MonitoredVolume,
@@ -286,7 +293,7 @@ public actor IncrementalInventoryMutator {
             try await observer.checkpoint()
             switch try await metadataReader.read(volume: volume, path: path) {
             case .record(let record):
-                try await store.stage(mutations: [.upsert(record)], target: target, for: runID)
+                try await store.stage(mutations: [.upsert(inventory.record(record))], target: target, for: runID)
                 return
             case .missing, .excluded, .inaccessible, .unavailable:
                 continue

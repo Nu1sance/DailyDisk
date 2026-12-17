@@ -1,7 +1,8 @@
 import DailyDiskCore
-import DailyDiskStore
 import Foundation
 import Testing
+
+@testable import DailyDiskStore
 
 struct StoreFixture {
     let rootURL: URL
@@ -10,7 +11,7 @@ struct StoreFixture {
     let scope: StorageDomainScope
     let volume: MonitoredVolume
 
-    init() async throws {
+    init(schemaVersion: Int = DailyDiskSchema.currentVersion) async throws {
         rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("DailyDiskStoreTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -22,7 +23,7 @@ struct StoreFixture {
             isInternal: true
         )
         volume = MonitoredVolume(
-            id: MonitoredVolume.ID("volume-test"),
+            id: MonitoredVolume.ID("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"),
             storageDomainID: domain.id,
             filesystemUUID: UUID(uuidString: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"),
             eventStoreUUID: UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"),
@@ -38,7 +39,11 @@ struct StoreFixture {
         )
         scope = try StorageDomainScope(domain: domain, volumes: [volume])
         store = try SQLiteInventoryStore(databaseURL: databaseURL)
-        try await store.prepare()
+        if schemaVersion == DailyDiskSchema.currentVersion {
+            try await store.prepare()
+        } else {
+            try DatabaseMigrator.migrate(SQLiteDatabase(url: databaseURL), targetVersion: schemaVersion)
+        }
         try await store.register(scope: scope)
     }
 

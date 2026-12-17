@@ -10,6 +10,9 @@ public struct DatabaseSpaceUsage: Equatable, Sendable {
     public let maintenanceStatus: String?
     public let lastMaintenanceAt: Date?
     public let lastReclaimedBytes: Int64?
+    public let removedDevicePairs: Int64
+    public let deviceRepairPending: Bool
+    public let deviceCompactionPending: Bool
 }
 
 public enum SpaceMaintenanceError: Error, Equatable, Sendable {
@@ -42,7 +45,7 @@ public struct SpaceMaintenancePolicy: Sendable {
 }
 
 extension SQLiteInventoryStore {
-    /// No inventory, report, ledger or checkpoint is rewritten by the maintenance protocol.
+    /// A one-time, balanced ledger repair runs before the native compaction checks.
     /// The writer lease remains held throughout native SQLite recovery and VACUUM.
     public func maintainSpace(
         at now: Date = Date(),
@@ -62,9 +65,25 @@ extension SQLiteInventoryStore {
             return
         }
         let hasReuseHistory = try database.scalarInt64("SELECT EXISTS(SELECT 1 FROM inventory_reuse_history)") == 1
-        if hasReuseHistory { try await observer.transition(to: .cleaningRetiredInventory, mode: nil) }
-        try pruneReuseHistory(at: now)
+        let hasRepair = try database.hasDeviceRepairWork
         let policy = SpaceMaintenancePolicy()
+        func availableSpace() throws -> Int64 {
+            if let availableBytes { return try availableBytes() }
+            var info = statfs()
+            guard statfs(database.url.deletingLastPathComponent().path, &info) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return try AccountingMath.multiply(Int64(info.f_bavail), Int64(info.f_bsize))
+        }
+        // Deletions use a bounded WAL even before VACUUM. Leave very low
+        // space machines alone and retry on a later natural invocation.
+        if hasRepair, try availableSpace() < policy.spaceReserve {
+            if force { throw SpaceMaintenanceError.insufficientSpace }
+            return
+        }
+        let cleaning = hasReuseHistory || hasRepair
+        if cleaning { try await observer.transition(to: .cleaningRetiredInventory, mode: nil) }
+        try pruneReuseHistory(at: now)
         let initialUsage = try database.spaceUsage()
         let expired = try retirementCandidates(at: now, window: policy.recoveryWindow)
         if !expired.isEmpty {
@@ -72,31 +91,40 @@ extension SQLiteInventoryStore {
             try pruneRetiredGenerations(at: now)
         }
         try database.collectHybridNodes()
+        if hasRepair {
+            let finished = try database.repairDeviceHistory { try availableSpace() >= policy.spaceReserve }
+            if !finished {
+                if force { throw SpaceMaintenanceError.insufficientSpace }
+                try await observer.transition(to: .preparing, mode: nil)
+                return
+            }
+        }
         let usage = try database.spaceUsage()
+        let repairCompaction = usage.deviceCompactionPending
         let lastAttempt = try database.scalarDouble("SELECT attempted_at FROM space_maintenance WHERE singleton = 1")
             .map(Date.init(timeIntervalSince1970:))
-        guard force || policy.shouldCompact(usage: usage, lastAttempt: lastAttempt, now: now) else {
-            if !expired.isEmpty || hasReuseHistory { try await observer.transition(to: .preparing, mode: nil) }
+        // Bypass normal thresholds once for the upgrade. An interrupted VACUUM
+        // still observes the cooldown. Low space is rechecked on a natural start.
+        let interrupted = usage.maintenanceStatus == "interrupted"
+        let coolingDown = lastAttempt.map { now.timeIntervalSince($0) < policy.cooldown } ?? false
+        guard
+            force || (repairCompaction && !(interrupted && coolingDown))
+                || policy.shouldCompact(usage: usage, lastAttempt: lastAttempt, now: now)
+        else {
+            if !expired.isEmpty || cleaning { try await observer.transition(to: .preparing, mode: nil) }
             return
         }
-        let available: Int64
-        if let availableBytes {
-            available = try availableBytes()
-        } else {
-            var info = statfs()
-            guard statfs(database.url.deletingLastPathComponent().path, &info) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            available = try AccountingMath.multiply(Int64(info.f_bavail), Int64(info.f_bsize))
-        }
+        let available = try availableSpace()
         // SQLite VACUUM can need twice the original file size in additional space.
         let required = try AccountingMath.add(
             AccountingMath.multiply(usage.databaseBytes, 2), policy.spaceReserve
         )
         guard available >= required else {
-            try recordMaintenance(status: "insufficientSpace", at: now, before: initialUsage.allocatedBytes)
+            if force || !repairCompaction || usage.maintenanceStatus != "insufficientSpace" {
+                try recordMaintenance(status: "insufficientSpace", at: now, before: initialUsage.allocatedBytes)
+            }
             if force { throw SpaceMaintenanceError.insufficientSpace }
-            if !expired.isEmpty { try await observer.transition(to: .preparing, mode: nil) }
+            if !expired.isEmpty || cleaning { try await observer.transition(to: .preparing, mode: nil) }
             return
         }
         try await observer.transition(to: .reclaimingSpace, mode: nil)
@@ -126,6 +154,9 @@ extension SQLiteInventoryStore {
                 try statement.bind(finished, at: 3)
                 try statement.bind(try AccountingMath.subtract(initialUsage.allocatedBytes, after), at: 4)
                 _ = try statement.step()
+                if repairCompaction {
+                    try database.execute("UPDATE device_repair_state SET needs_compaction=0 WHERE singleton=1")
+                }
             }
         } catch {
             try? database.transaction {
@@ -139,8 +170,8 @@ extension SQLiteInventoryStore {
     public func recoverSpaceMaintenance(verifyRegardless: Bool = false) throws {
         let status = try database.scalarText("SELECT status FROM space_maintenance WHERE singleton = 1")
         guard verifyRegardless || status == "running" || status == "failed" else { return }
-        // SQLite has opened/recovered its transaction before this query. Never
-        // automatically retry an interrupted compaction; validate before scanning.
+        // SQLite has opened/recovered its transaction before this query.
+        // Verify before scanning. Scheduled retries still respect the cooldown.
         try verifyMaintenanceDatabase()
         try database.transaction {
             try database.execute(
@@ -302,11 +333,16 @@ extension SQLiteDatabase {
                 if !record.columnIsNull(2) { reclaimed = record.columnInt64(2) }
             }
         }
+        // Settings can open before the first post-upgrade writer migrates an old database.
+        let hasRepairState = (try scalarInt64("PRAGMA user_version") ?? 0) >= 9
+        let pairs = hasRepairState ? try scalarInt64("SELECT removed_pairs FROM device_repair_state") : nil
         return DatabaseSpaceUsage(
             allocatedBytes: allocated,
             databaseBytes: try AccountingMath.multiply(pages, pageSize),
             reusableBytes: try AccountingMath.multiply(free, pageSize),
-            maintenanceStatus: status, lastMaintenanceAt: completed, lastReclaimedBytes: reclaimed
+            maintenanceStatus: status, lastMaintenanceAt: completed, lastReclaimedBytes: reclaimed,
+            removedDevicePairs: pairs ?? 0, deviceRepairPending: hasRepairState ? try hasDeviceRepairWork : false,
+            deviceCompactionPending: hasRepairState ? try needsDeviceCompaction : false
         )
     }
 }

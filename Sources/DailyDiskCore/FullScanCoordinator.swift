@@ -117,6 +117,7 @@ public struct FullScanCoordinator: Sendable {
             throw FullScanError.invalidVolumeScope
         }
         let previousState = try await store.state(for: volume.id)
+        let inventory = try await InventoryIdentity(volume: volume, deviceID: store.inventoryDeviceID(for: volume))
         let comparesSnapshots: Bool = if case .daily = mode { true } else { false }
         switch mode {
         case .initial where previousState != nil:
@@ -241,7 +242,8 @@ public struct FullScanCoordinator: Sendable {
                     volume: volume,
                     runID: run.id,
                     observer: progressTracker
-                ) { batch in
+                ) { raw in
+                    let batch = try inventory.batch(raw)
                     if reusesInventory {
                         try await store.observeFullComparison(
                             records: batch.records, volumeID: volume.id, runID: run.id)

@@ -1,9 +1,10 @@
 import DailyDiskCore
 import DailyDiskPlatform
-import DailyDiskStore
 import Darwin
 import Foundation
 import Testing
+
+@testable import DailyDiskStore
 
 private struct CoordinatorLatestReportReader: LatestReportReading {
     let date: Date?
@@ -141,7 +142,7 @@ private struct CoordinatorFixture {
     let topology: VolumeTopology
     let store: SQLiteInventoryStore
 
-    init() async throws {
+    init(legacyDatabase: Bool = false) async throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("DailyDiskCoordinatorTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -157,10 +158,11 @@ private struct CoordinatorFixture {
         var status = Darwin.stat()
         #expect(lstat(root.path, &status) == 0)
         let eventStoreUUID = UUID()
+        let filesystemUUID = UUID()
         volume = MonitoredVolume(
-            id: MonitoredVolume.ID("coordinator-volume"),
+            id: MonitoredVolume.ID(filesystemUUID.uuidString),
             storageDomainID: domain.id,
-            filesystemUUID: UUID(),
+            filesystemUUID: filesystemUUID,
             eventStoreUUID: eventStoreUUID,
             deviceID: UInt64(UInt32(bitPattern: status.st_dev)),
             mountPath: root.path,
@@ -179,7 +181,11 @@ private struct CoordinatorFixture {
             discoveredAt: Date()
         )
         store = try SQLiteInventoryStore(databaseURL: databaseURL)
-        try await store.prepare()
+        if legacyDatabase {
+            try DatabaseMigrator.migrate(SQLiteDatabase(url: databaseURL), targetVersion: 8)
+        } else {
+            try await store.prepare()
+        }
     }
 
     func makeCoordinator(
@@ -222,6 +228,9 @@ private struct CoordinatorFixture {
             progressFactory: progressFactory,
             scheduledReportHandler: { _ in await notificationProbe.record() },
             retentionHandler: retentionHandler,
+            spaceMaintenance: { tracker in
+                try await store.maintainSpace(observer: tracker, availableBytes: { Int64.max })
+            },
             errorHandler: { event, _ in await errorProbe?.record(event) }
         )
     }
@@ -239,6 +248,65 @@ private enum CoordinatorTestError: Error {
 private actor InterruptedCommitProgressProbe: ScanProgressReporting {
     private(set) var phases: [ScanProgressPhase] = []
     func publish(_ snapshot: ScanProgressSnapshot) { phases.append(snapshot.phase) }
+}
+
+@Test("An upgraded scheduled helper repairs and compacts before the not-due gate, with no new scan")
+func automaticRepairWithoutScan() async throws {
+    let fixture = try await CoordinatorFixture(legacyDatabase: true)
+    defer { fixture.remove() }
+    try await fixture.store.register(scope: StorageDomainScope(domain: fixture.domain, volumes: [fixture.volume]))
+    let runID = ScanRun.ID()
+    let db = try SQLiteDatabase(url: fixture.databaseURL)
+    try db.execute(
+        """
+        INSERT INTO scan_runs(id,kind,reason,status,started_at,finished_at,inventory_completed_at)
+        VALUES('\(runID.rawValue.uuidString)','full','dailySchedule','succeeded',1,2,2);
+        INSERT INTO daily_reports VALUES(
+          '\(runID.rawValue.uuidString)','\(fixture.domain.id.rawValue)',2,0,0,0,0,0,0,x'7b7d',0,2);
+        """)
+    for adding in [true, false] {
+        let device: UInt64 = adding ? 5 : 6
+        let change = try ChangeRecord(
+            runID: runID, volumeID: fixture.volume.id,
+            objectIdentity: FileIdentity(volumeID: fixture.volume.id, deviceID: device, inode: 2),
+            kind: adding ? .snapshotAddition : .snapshotRemoval,
+            pathBefore: adding ? nil : .root, pathAfter: adding ? .root : nil,
+            effect: .objectTransition(before: adding ? nil : .zero, after: adding ? .zero : nil))
+        let row = try db.prepare(
+            """
+            INSERT INTO change_ledger(run_id,volume_id,kind,source,path_before,path_after,
+                logical_delta,allocated_delta,classification,payload_json)
+            VALUES(?,?,?,'snapshotComparison',?,?,0,0,'ordinary',?)
+            """)
+        try row.bind(runID.rawValue.uuidString, at: 1)
+        try row.bind(fixture.volume.id.rawValue, at: 2)
+        try row.bind(change.kind.rawValue, at: 3)
+        try row.bind(change.pathBefore?.bytes, at: 4)
+        try row.bind(change.pathAfter?.bytes, at: 5)
+        try row.bind(JSONEncoder().encode(change), at: 6)
+        _ = try row.step()
+    }
+    let notifications = CoordinatorNotificationProbe()
+    let probe = InterruptedCommitProgressProbe()
+    let coordinator = try fixture.makeCoordinator(
+        latestReportDate: Date(), notificationProbe: notifications,
+        progressFactory: { id, trigger, start, _ in
+            try ScanProgressTracker(
+                context: ScanProgressContext(requestID: id, trigger: trigger, startedAt: start),
+                reporter: probe, cancellationChecker: TaskScanCancellationChecker())
+        })
+    let summary = await coordinator.run(mode: .scheduled)
+    #expect(summary.terminalState == .skippedNotDue)
+    #expect(await notifications.count == 0)
+    #expect(try db.scalarInt64("SELECT COUNT(*) FROM change_ledger") == 0)
+    #expect(try db.scalarInt64("SELECT COUNT(*) FROM scan_runs") == 1)
+    #expect(try db.scalarText("SELECT status FROM space_maintenance") == "completed")
+    let phases = await probe.phases
+    #expect(
+        Array(phases.prefix(6)) == [
+            .preparing, .cleaningRetiredInventory, .reclaimingSpace, .verifyingMaintenance, .preparing,
+            .discoveringStorage,
+        ])
 }
 
 @Test("Restart before SQLite commit shows cleanup before resuming inventory work")

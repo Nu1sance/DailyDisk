@@ -190,7 +190,7 @@ func fullReuseMigration() throws {
         INSERT INTO hybrid_canonical VALUES(1,1,1,1,1,'ordinary');
         INSERT INTO daily_reports VALUES('run','domain',2,0,0,0,0,0,0,x'010203',0,2);
         """)
-    try DatabaseMigrator.migrate(db)
+    try DatabaseMigrator.migrate(db, targetVersion: 8)
     #expect(try db.scalarInt64("PRAGMA user_version") == 8)
     #expect(try db.scalarInt64("SELECT allocated_bytes FROM hybrid_objects") == 128)
     #expect(try db.scalarInt64("SELECT last_committed_event_id FROM checkpoints") == 123)

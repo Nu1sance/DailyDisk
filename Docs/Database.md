@@ -22,7 +22,7 @@ The app may replay already delivered FSEvents after a power loss, so inventory o
 
 ## Schema migration
 
-First launch prepares the local database and applies bundled migrations automatically; source-build users do not install a database server or run SQL setup scripts. The system SQLite library is linked through `CSQLite`.
+The first writer invocation prepares the local database and applies bundled migrations automatically. Opening the GUI alone never migrates a database. The system SQLite library is linked through `CSQLite`.
 
 `schema_metadata` records every applied migration version and stable name. `PRAGMA user_version` must exactly match the latest contiguous metadata row before any migration runs. DailyDisk rejects:
 
@@ -33,6 +33,18 @@ First launch prepares the local database and applies bundled migrations automati
 - disagreement between metadata and `user_version`
 
 Migration resources are listed explicitly in `DatabaseMigrator`; filenames are not inferred from a generic pattern. Each schema migration and both version markers commit in one transaction.
+
+## Schema 9 and historical device changes
+
+Migration 009 creates a small repair queue for existing successful full runs and a singleton with the removed pair count and pending compaction flag. No inventory rebuild, historical re-encoding or large index build occurs during migration. A new database has no repair jobs. Older writers reject the newer schema.
+
+At the next idle helper invocation, pending report recovery takes priority. For a published full run, the repair requires an internal Data volume identified by its filesystem UUID in the report domain. Exactly one ordinary snapshot addition and one removal of the root must show the same inode on different devices. The repair then merges the two original device streams in signed SQLite inode order using the existing run/sequence index. Each deletion requires matching raw path, inode, logical and allocated size, verified kind and source, and agreement between the original validated JSON record and the row. Other devices, changed sizes, renames, ambiguous roots, malformed rows, transfers, increments and reconciliation entries are retained. A changed root size does not invalidate device evidence, but keeps that root pair.
+
+Each transaction advances through up to 2,048 comparisons and saves both cursors, volume and device pair with any balanced deletions. A restarted writer can continue after the root pair has gone. Sequence gaps are valid. Historical report payloads, rankings, samples, active inventory and checkpoints remain unchanged. No age-based deletion of genuine changes is performed.
+
+Before starting upgrade cleanup and between batches the writer checks for 1 GB of working space. Deleted pages become reusable immediately. If any pairs were removed, verified native compaction runs once without the usual free-page thresholds or the cooldown for a previous successful maintenance. The normal free-space preflight still applies. Low space leaves work pending until a later natural helper invocation. Interrupted compaction is verified and respects the seven-day cooldown. Verified completion clears the pending flag atomically with the maintenance result.
+
+New object transitions store a JSON array in `change_ledger.payload_json` containing format version 1, unsigned device and inode, then logical and allocated sizes for each present path in before/after order. The existing columns supply run, volume, paths, kind, source and classification. Both recovery and report paging reconstruct a validated change and compare signed deltas. They also accept the original full JSON objects used by existing rows, transfers and path-only effects. External reports retain their original encoding.
 
 ## Inventory generations
 
@@ -138,7 +150,7 @@ The cancellable `preservingOpaqueInventory` phase separates history preservation
 
 The GUI requests `reclaimSpace` through the fixed private Control schema; `DailyDiskAgent` executes it without starting inventory traversal. Normal helper runs also evaluate maintenance before scanning. Both paths hold the existing exclusive writer lease; the stable data lease excludes reset, and native SQLite locking coordinates WAL-aware readers. There is no file replacement or second writer.
 
-Idle maintenance first prunes eligible retired inventory. Automatic compaction requires more than 1,000,000,000 free bytes, a free-page fraction above 25%, and at least seven days since the last attempt. Recording unsuccessful attempts prevents repeated automatic compression attempts on every launch. Manual requests bypass these thresholds, but never the recovery or space checks. Pending reports are recovered by the normal scan workflow before manual maintenance is retried.
+Idle maintenance first prunes eligible retired inventory. Routine automatic compaction requires more than 1,000,000,000 free bytes, a free-page fraction above 25%, and at least seven days since the last attempt. Recording unsuccessful attempts prevents repeated automatic compression attempts on every launch. Manual requests bypass these thresholds, but never the recovery or space checks. Pending reports are recovered by the normal scan workflow before manual maintenance is retried.
 
 Before native `VACUUM`, available filesystem space must cover twice the database logical size plus 1 GB reserve. This is a conservative preflight, not a guarantee against concurrent external disk usage; SQLite failures still roll back. Expired inventory deletion may already have completed when compaction is declined. The maintenance marker records the attempt before compression. Full integrity and foreign-key checks, checkpoint identity comparisons, inventory/ledger/sample counts, and report payload digests bracket compaction. Allocation samples and the last successful reduction are stored separately from report accounting. Native SQLite handles crash rollback; on restart a running/failed maintenance is verified before further work. A resumed manual request reports interruption and requires explicit retry, rather than automatically repeating compression.
 
@@ -174,7 +186,7 @@ One FULL-durability transaction verifies the previous checkpoint and sealed sema
 
 Every in-place commit, including subsequent incremental commits, saves its prior checkpoint and changed old values so it cannot break an earlier retained baseline. A null old value means that key did not previously exist. Monotonic history versions, not wall-clock order, define the chain. `retainedRecord(before:path:)` resolves an old path/object lazily without copying a historical inventory or pinning WAL readers. This is an internal recovery-read API, not a GUI rollback feature.
 
-Idle maintenance keeps a contiguous history suffix covering the 24-hour window and unpublished reports; even a backwards clock cannot remove a needed intermediate version. Only expired published prefixes are removed, under the non-cancellable cleanup progress boundary. Referenced generations remain pinned until their history expires. Old path bytes are stored directly, so node garbage collection cannot destroy historical path reconstruction. Historical reports/ledger/samples remain subject to existing retention, and VACUUM remains threshold/cooldown driven.
+Idle maintenance keeps a contiguous history suffix covering the 24-hour window and unpublished reports; even a backwards clock cannot remove a needed intermediate version. Only expired published prefixes are removed, under the non-cancellable cleanup progress boundary. Referenced generations remain pinned until their history expires. Old path bytes are stored directly, so node garbage collection cannot destroy historical path reconstruction. Historical reports, genuine changes and samples stay available. The one-time schema 9 repair is independent of the recovery history window.
 
 Inventory deletion checks index opaque roots once per comparison. Exact roots and merged raw-byte descendant intervals preserve unreadable coverage, including non-UTF-8 names and adjacent directory names. Per-path range lookup is logarithmic in the number of merged intervals; the index is memory-only and does not require a migration.
 

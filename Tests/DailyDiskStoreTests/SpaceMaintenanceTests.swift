@@ -5,7 +5,7 @@ import Testing
 
 @testable import DailyDiskStore
 
-private func publishBaseline(_ baseline: BaselineResult, in fixture: StoreFixture) async throws {
+func publishBaseline(_ baseline: BaselineResult, in fixture: StoreFixture) async throws {
     let report = try DailyReport(
         runID: baseline.run.id, generatedAt: Date(timeIntervalSince1970: 21),
         storageDomainID: fixture.scope.domain.id,
@@ -166,7 +166,8 @@ func maintenanceThresholds() {
     func usage(_ size: Int64, _ free: Int64) -> DatabaseSpaceUsage {
         DatabaseSpaceUsage(
             allocatedBytes: size, databaseBytes: size, reusableBytes: free,
-            maintenanceStatus: nil, lastMaintenanceAt: nil, lastReclaimedBytes: nil)
+            maintenanceStatus: nil, lastMaintenanceAt: nil, lastReclaimedBytes: nil,
+            removedDevicePairs: 0, deviceRepairPending: false, deviceCompactionPending: false)
     }
     let now = Date(timeIntervalSince1970: 1_000_000)
     #expect(!policy.shouldCompact(usage: usage(1000, 0), lastAttempt: nil, now: now))

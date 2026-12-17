@@ -140,6 +140,34 @@ public actor SQLiteInventoryStore: InventoryStoring {
         try loadState(for: volumeID)
     }
 
+    public func inventoryDeviceID(for volume: MonitoredVolume) async throws -> UInt64 {
+        guard volume.inventoryMode == .full, volume.role == .data, volume.isInternal, !volume.isRemovable,
+            let uuid = volume.filesystemUUID, !volume.topologyFingerprint.isEmpty,
+            volume.id.rawValue == uuid.uuidString,
+            let state = try loadState(for: volume.id),
+            state.checkpoint.topologyFingerprint == volume.topologyFingerprint
+        else { return volume.deviceID }
+        // Registration refreshes volumes.device_id even on a no-op login. Only the
+        // committed root is authoritative. Unreadable descendants can have older IDs.
+        let root = try database.prepare(
+            """
+            SELECT p.device_id FROM hybrid_generations g
+            CROSS JOIN hybrid_volumes v ON v.id=g.volume_id
+            CROSS JOIN volumes m ON m.id=v.external_id
+            CROSS JOIN hybrid_order d ON d.generation_id=g.id AND d.path=x''
+            CROSS JOIN hybrid_paths p ON p.generation_id=g.id AND p.path_id=d.path_id
+            WHERE g.external_id=? AND m.id=? AND m.filesystem_uuid=? AND m.storage_domain_id=?
+            """)
+        try root.bind(state.activeGeneration.id.rawValue.uuidString, at: 1)
+        try root.bind(volume.id.rawValue, at: 2)
+        try root.bind(uuid.uuidString, at: 3)
+        try root.bind(volume.storageDomainID.rawValue, at: 4)
+        guard try root.step(), let device = UInt32(exactly: root.columnInt64(0)), device != 0 else {
+            return volume.deviceID
+        }
+        return UInt64(device)
+    }
+
     public func begin(run: ScanRun) async throws {
         guard run.status == .running, run.finishedAt == nil, run.errorCount == 0 else {
             throw StoreInvariantError.invalidRunState
@@ -3563,7 +3591,7 @@ extension SQLiteInventoryStore {
             try statement.bind(change.logicalDelta, at: 8)
             try statement.bind(change.allocatedDelta, at: 9)
             try statement.bind(change.classification.rawValue, at: 10)
-            try statement.bind(encoder.encode(change), at: 11)
+            try statement.bind(LedgerPayload.encode(change, encoder: encoder), at: 11)
             _ = try statement.step()
         }
     }
@@ -3741,15 +3769,12 @@ extension SQLiteInventoryStore {
 
     fileprivate func loadChanges(runID: ScanRun.ID) throws -> [ChangeRecord] {
         let statement = try database.prepare(
-            "SELECT payload_json FROM change_ledger WHERE run_id = ? ORDER BY sequence"
+            "SELECT l.sequence, \(LedgerPayload.columns) FROM change_ledger l WHERE l.run_id = ? ORDER BY l.sequence"
         )
         try statement.bind(runID.rawValue.uuidString, at: 1)
         var result: [ChangeRecord] = []
         while try statement.step() {
-            guard let data = statement.columnData(0) else {
-                throw StoreInvariantError.corruptStoredValue("change payload")
-            }
-            result.append(try decoder.decode(ChangeRecord.self, from: data))
+            result.append(try LedgerPayload.decode(statement, runID: runID, decoder: decoder))
         }
         return result
     }

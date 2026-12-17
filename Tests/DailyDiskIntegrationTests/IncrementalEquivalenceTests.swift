@@ -200,7 +200,8 @@ private struct IncrementalFixture {
     let baselineCheckpoint: Checkpoint
     let baselineSample: StorageSample
 
-    static func make(storeClock: any Clock = SystemClock()) async throws -> IncrementalFixture {
+    static func make(storeClock: any Clock = SystemClock(), remounted: Bool = false) async throws -> IncrementalFixture
+    {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("DailyDiskIncremental", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -219,10 +220,11 @@ private struct IncrementalFixture {
             isInternal: true
         )
         let eventStoreUUID = UUID()
+        let filesystemUUID = UUID()
         let volume = MonitoredVolume(
-            id: MonitoredVolume.ID("incremental-volume"),
+            id: MonitoredVolume.ID(filesystemUUID.uuidString),
             storageDomainID: domain.id,
-            filesystemUUID: UUID(),
+            filesystemUUID: filesystemUUID,
             eventStoreUUID: eventStoreUUID,
             deviceID: UInt64(UInt32(bitPattern: status.st_dev)),
             mountPath: root.path,
@@ -277,7 +279,21 @@ private struct IncrementalFixture {
             )
         )
         _ = try await scanner.scan(volume: volume, runID: run.id) { batch in
-            try await store.append(records: batch.records, to: generation.id)
+            // Seed the prior mount's st_dev independently of the actual filesystem,
+            // which the subsequent metadata readers and scanners must still validate.
+            let records = try batch.records.map { record in
+                guard remounted else { return record }
+                let object = record.object
+                let key = FileIdentity(volumeID: volume.id, deviceID: volume.deviceID ^ 1, inode: object.identity.inode)
+                return try InventoryRecord(
+                    object: InventoryObject(
+                        identity: key, kind: object.kind, footprint: object.footprint, linkCount: object.linkCount,
+                        modifiedAt: object.modifiedAt, metadataChangedAt: object.metadataChangedAt),
+                    path: InventoryPath(
+                        volumeID: volume.id, relativePath: record.path.relativePath, parentPath: record.path.parentPath,
+                        objectIdentity: key, classification: record.path.classification))
+            }
+            try await store.append(records: records, to: generation.id)
         }
         try await store.finalizeCanonicalAttribution(
             target: .stagingGeneration(generation.id),
@@ -504,9 +520,9 @@ func incrementalInventoryEqualsFullInventory() async throws {
     )
 }
 
-@Test("MustScanSubDirs is discharged by authoritative subtree replacement")
-func mustScanSubdirectoriesIsRepaired() async throws {
-    let fixture = try await IncrementalFixture.make()
+@Test("MustScanSubDirs preserves inventory identity across remounts", arguments: [false, true])
+func mustScanSubdirectoriesIsRepaired(remounted: Bool) async throws {
+    let fixture = try await IncrementalFixture.make(remounted: remounted)
     defer { fixture.remove() }
     try FileManager.default.removeItem(
         at: fixture.root.appendingPathComponent("directory/subdirectory/nested-file")
@@ -562,12 +578,14 @@ func mustScanSubdirectoriesIsRepaired() async throws {
     let outcome = try await scanner.run(volume: fixture.volume, scope: fixture.scope)
 
     #expect(outcome.changes.contains { $0.kind == .eventRemoved })
+    #expect(!outcome.changes.contains { $0.kind == .eventCreated })
+    #expect(outcome.changes.allSatisfy { $0.objectIdentity.deviceID == fixture.volume.deviceID ^ (remounted ? 1 : 0) })
     #expect(outcome.checkpoint.lastCommittedEventID == 11)
 }
 
-@Test("Removing a non-final hard link refreshes surviving object metadata")
-func incrementalHardLinkRemovalRefreshesIdentity() async throws {
-    let fixture = try await IncrementalFixture.make()
+@Test("Removing a non-final hard link refreshes surviving object metadata across remounts", arguments: [false, true])
+func incrementalHardLinkRemovalRefreshesIdentity(remounted: Bool) async throws {
+    let fixture = try await IncrementalFixture.make(remounted: remounted)
     defer { fixture.remove() }
     try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("a-baseline-link"))
 
@@ -634,6 +652,7 @@ func incrementalHardLinkRemovalRefreshesIdentity() async throws {
         paths: [try RelativePath(validating: "a")]
     )
     #expect(surviving.first?.object.linkCount == 1)
+    #expect(surviving.first?.object.identity.deviceID == fixture.volume.deviceID ^ (remounted ? 1 : 0))
     try await fixture.store.fail(runID: inspection.id, errors: [], finishedAt: Date(timeIntervalSince1970: 31))
 }
 
@@ -1335,10 +1354,13 @@ func inodeReuseRequiresNoSurvivingAliases() async throws {
     }
 }
 
-@Test("Daily full replays E0-E1 races into staging and attributes them once")
-func dailyFullReplaysLiveRace() async throws {
-    let fixture = try await IncrementalFixture.make()
+@Test("Daily full attributes a live creation once across remounts", arguments: [false, true])
+func dailyFullReplaysLiveRace(remounted: Bool) async throws {
+    let fixture = try await IncrementalFixture.make(remounted: remounted)
     defer { fixture.remove() }
+    try await fixture.store.register(scope: fixture.scope)
+    let original = fixture.volume.deviceID ^ (remounted ? 1 : 0)
+    #expect(try await fixture.store.inventoryDeviceID(for: fixture.volume) == original)
     let livePath = try RelativePath(validating: "live-created")
     let liveEvent = FileSystemEvent(
         id: 11,
@@ -1408,7 +1430,10 @@ func dailyFullReplaysLiveRace() async throws {
     )
 
     #expect(outcome.reconciliation.eventChanges.isEmpty)
-    #expect(outcome.reconciliation.snapshotChanges.map(\.kind).contains(.snapshotAddition))
+    let changes = outcome.reconciliation.snapshotChanges
+    #expect(changes.filter { $0.kind == .snapshotAddition }.map(\.pathAfter) == [livePath])
+    #expect(!changes.contains { $0.kind == .snapshotRemoval })
+    #expect(changes.allSatisfy { $0.objectIdentity.deviceID == original })
     #expect(outcome.reconciliation.reconciliationChanges.isEmpty)
 }
 
@@ -1519,9 +1544,12 @@ func dailyFullIgnoresOldJournal() async throws {
     #expect(outcome.reconciliation.eventChanges.isEmpty)
 }
 
-@Test("Daily full snapshot growth survives report persistence without correction alerts")
-func dailyFullReportsSnapshotDifference() async throws {
-    let fixture = try await IncrementalFixture.make(storeClock: AdvancingClock(Date(timeIntervalSince1970: 86400)))
+@Test(
+    "Daily full snapshot growth survives remount and report persistence without correction alerts",
+    arguments: [false, true])
+func dailyFullReportsSnapshotDifference(remounted: Bool) async throws {
+    let fixture = try await IncrementalFixture.make(
+        storeClock: AdvancingClock(Date(timeIntervalSince1970: 86400)), remounted: remounted)
     defer { fixture.remove() }
     try Data(repeating: 0x41, count: 16_384).write(to: fixture.root.appendingPathComponent("a"))
     try Data(repeating: 0x42, count: 24_576).write(to: fixture.root.appendingPathComponent("b"))
@@ -1591,6 +1619,8 @@ func dailyFullReportsSnapshotDifference() async throws {
     #expect(outcome.reconciliation.eventChanges.isEmpty)
     #expect(outcome.reconciliation.reconciliationChanges.isEmpty)
     #expect(outcome.reconciliation.breakdown == nil)
+    #expect(!outcome.reconciliation.snapshotChanges.contains { $0.kind == .snapshotAddition })
+    #expect(outcome.reconciliation.snapshotChanges.filter { $0.kind == .snapshotRemoval }.count == 1)
     #expect(
         outcome.reconciliation.snapshotChanges.contains {
             $0.pathBefore?.displayString == "c-old" && $0.allocatedDelta < 0
@@ -1620,6 +1650,9 @@ func dailyFullReportsSnapshotDifference() async throws {
         report: generated.report, currentSample: sample)
     #expect(alerts?.reasons.contains(.largeReconciliation) != true)
     let reader = try SQLiteReportStore(databaseURL: fixture.databaseRoot.appendingPathComponent("DailyDisk.sqlite"))
+    let page = try await reader.reportChangePage(
+        runID: generated.report.runID, storageDomainID: fixture.scope.domain.id)
+    #expect(page.entries.map(\.change) == outcome.reconciliation.snapshotChanges)
     #expect(
         try await reader.latestSuccessfulFullReportDate(for: fixture.scope.domain.id)
             == Date(timeIntervalSince1970: 86401))

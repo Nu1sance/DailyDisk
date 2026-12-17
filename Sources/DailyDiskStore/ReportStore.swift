@@ -67,7 +67,7 @@ public final class DatabaseResetLease: @unchecked Sendable {
 }
 
 public actor SQLiteReportStore {
-    /// Immutable published ledger rows, bounded by (run_id, sequence). No OFFSET,
+    /// Published ledger rows, bounded by (run_id, sequence). No OFFSET,
     /// temporary materialized table, persistent cursor or database write.
     public func reportChangePage(
         runID: ScanRun.ID, storageDomainID: StorageDomain.ID,
@@ -85,7 +85,7 @@ public actor SQLiteReportStore {
         }
         let statement = try database.prepare(
             """
-            SELECT l.sequence, l.payload_json, l.volume_id
+            SELECT l.sequence, \(LedgerPayload.columns)
             FROM change_ledger l INDEXED BY change_ledger_run_idx
             WHERE l.run_id = ? AND l.sequence > ? AND l.classification = 'ordinary' AND l.kind <> 'baseline'
               AND EXISTS (SELECT 1 FROM daily_reports r WHERE r.run_id = l.run_id AND r.storage_domain_id = ?)
@@ -101,13 +101,7 @@ public actor SQLiteReportStore {
         var entries: [ReportChangeEntry] = []
         while try statement.step() {
             try Task.checkCancellation()
-            guard let payload = statement.columnData(1) else {
-                throw StoreInvariantError.corruptStoredValue("Missing change")
-            }
-            let change = try decoder.decode(ChangeRecord.self, from: payload)
-            guard change.runID == runID, change.volumeID.rawValue == statement.columnText(2) else {
-                throw StoreInvariantError.corruptStoredValue("Change identity mismatch")
-            }
+            let change = try LedgerPayload.decode(statement, runID: runID, decoder: decoder)
             entries.append(ReportChangeEntry(id: statement.columnInt64(0), change: change))
         }
         let hasMore = entries.count > limit

@@ -48,6 +48,10 @@ This makes `/System/Volumes/Data` the writable startup scan root and prevents a 
 
 The topology fingerprint contains only stable APFS container, volume, volume-group, role, and policy identity. BSD names, `dev_t`, mount paths, and FSEvents database UUIDs are transient observations and are tracked separately. Reboot-time disk renumbering therefore does not look like an APFS topology replacement.
 
+The mount device can change between runs. The kernel-facing scanner, metadata reader, FSEvents sessions and deleted-open diagnostics always see the live device. On a full-inventory internal Data volume with matching filesystem UUID, domain and checkpoint topology, the store looks up the active generation's empty raw path. Its device number remains the inventory key for that volume. The volume registration row can already have been refreshed by a login that performed no scan. Using the root avoids treating that refreshed number or an old opaque descendant as the baseline.
+
+After mount validation, full and subtree scan batches, individual metadata reads and surviving hard-link reads use that inventory key. The actual inode and volume stay unchanged. An absent baseline or different topology uses the live identity. Revalidation still rejects a device change during a daily scan.
+
 Only full-inventory mounted volumes retain an FSEvents UUID. Metrics-only System volumes deliberately store no event UUID, so their non-event baseline path cannot be mistaken for an event-checkpoint advance.
 
 ## Command execution

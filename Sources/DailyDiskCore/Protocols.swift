@@ -623,6 +623,8 @@ public protocol InventoryStoring: Sendable {
     func activeRuns() async throws -> [ScanRun]
     func scanRun(id: ScanRun.ID) async throws -> ScanRun?
     func state(for volumeID: MonitoredVolume.ID) async throws -> InventoryState?
+    /// Resolve the active inventory's device namespace independently of the current mount.
+    func inventoryDeviceID(for volume: MonitoredVolume) async throws -> UInt64
     func begin(run: ScanRun) async throws
 
     func beginFullComparison(volumeID: MonitoredVolume.ID, runID: ScanRun.ID) async throws -> Bool

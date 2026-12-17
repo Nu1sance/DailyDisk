@@ -143,7 +143,7 @@ struct ScanProgressView: View {
 extension ScanProgressPhase {
     var userTitle: String {
         switch self {
-        case .cleaningRetiredInventory: "正在清理过期基线"
+        case .cleaningRetiredInventory: "正在整理历史数据"
         case .reclaimingSpace: "正在回收数据库空间"
         case .verifyingMaintenance: "正在验证维护结果"
         case .queued, .waitingForWriter: "等待后台开始检查"
@@ -167,7 +167,7 @@ extension ScanProgressPhase {
 
     var userDetail: String {
         switch self {
-        case .cleaningRetiredInventory: "移除已超过恢复窗口的旧库存，历史报告和当前基线会保留。"
+        case .cleaningRetiredInventory: "清理过期基线和设备编号变化产生的重复明细。历史报告和当前基线会保留。"
         case .reclaimingSpace: "正在整理数据库并释放空闲空间，较大的数据库可能需要几分钟。"
         case .verifyingMaintenance: "正在检查数据库、当前基线和报告是否完整。"
         case .queued, .waitingForWriter: "请求已收到，正在等待后台任务就绪。"

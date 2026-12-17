@@ -59,7 +59,19 @@ struct DiagnosticsView: View {
                         LabeledContent("上次维护", value: date.formatted())
                         LabeledContent("占用减少", value: bytes(reclaimed))
                     }
-                    if let status = usage.maintenanceStatus {
+                    if usage.removedDevicePairs > 0 {
+                        LabeledContent("升级已清理的重复明细", value: "\(usage.removedDevicePairs.formatted()) 对")
+                    }
+                    if usage.deviceRepairPending {
+                        Text("历史明细待整理。后台会在有足够空间且没有待恢复报告时自动继续。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if usage.deviceCompactionPending && usage.maintenanceStatus == "insufficientSpace" {
+                        Text("重复明细已清理，临时空间不足。空间充足后，后台会在下次检查时自动压缩。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if usage.deviceCompactionPending && usage.maintenanceStatus == "interrupted" {
+                        Text("压缩曾中断，数据库已验证。后台将在七天冷却期后自动重试。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if let status = usage.maintenanceStatus {
                         Text(maintenanceStatus(status)).font(.caption).foregroundStyle(.secondary)
                     }
                 }

@@ -135,6 +135,10 @@ Installed recovery validation after the paging repair completed successfully acr
 
 ## Space maintenance regression gates
 
+Exercise a populated schema 8 database through schema 9 migration, pending publication, exact remount-pair cleanup in both device orders, rollback after a committed batch, restart, low space and verified compaction. Confirm that current inventory, checkpoints, reports, rankings, real size and path changes survive. A scheduled invocation that is already up to date must still run the upgrade without creating a scan or notification. Check compact and legacy ledger payloads on a mixed page with raw paths, large unsigned identities and inconsistent deltas.
+
+Simulate different previous and current device numbers with a real temporary directory. Cover full comparisons, scan-time creation, subsequent manual subtree replacement and surviving hard links. A different filesystem UUID or topology must never inherit the previous inventory device.
+
 Migration tests preserve checkpoints and exercise retention timestamps at fractional precision. Synthetic fixtures cover expiry boundaries, pending reports, running scans, rollback of cascaded cleanup, long paths, non-UTF-8 hard-link aliases, space preflight failure, writer contention, and report/checkpoint preservation through real VACUUM. A subprocess test kills `/usr/bin/sqlite3` during VACUUM WAL writes and verifies reopened inventory/report integrity; it uses only a temporary synthetic database.
 
 Platform/App coverage exercises the distinct `reclaimSpace` request, persisted fractional-time progress, cancellation closure, GUI reconnect, zero-domain `maintenanceCompleted`, explicit insufficient-space errors, and interrupted manual maintenance without automatic re-compression. Normal overview polling still does not run storage analysis or full verification.
