@@ -10,7 +10,7 @@ enum MainSection: Hashable {
 struct MainWindow: View {
     @ObservedObject var controller: AppController
     @Binding var section: MainSection?
-    @Binding var showsSettings: Bool
+    let openSettings: (SettingsPage) -> Void
 
     var body: some View {
         NavigationSplitView {
@@ -18,12 +18,14 @@ struct MainWindow: View {
                 Label("概览", systemImage: "chart.bar").tag(MainSection.overview)
                 Label("历史", systemImage: "clock").tag(MainSection.history)
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
+            .navigationSplitViewColumnWidth(min: 168, ideal: 200, max: 260)
             .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         } detail: {
             switch section ?? .overview {
             case .overview:
-                StatusView(controller: controller) { section = .history }
+                StatusView(
+                    controller: controller, showHistory: { section = .history },
+                    showSettings: { openSettings(.storage) })
             case .history:
                 HistoryView(controller: controller)
             }
@@ -39,7 +41,7 @@ struct MainWindow: View {
         VStack(alignment: .leading, spacing: 8) {
             status
             Button {
-                showsSettings = true
+                openSettings(.general)
             } label: {
                 Label("设置", systemImage: "gearshape")
                     .frame(maxWidth: .infinity, alignment: .leading)

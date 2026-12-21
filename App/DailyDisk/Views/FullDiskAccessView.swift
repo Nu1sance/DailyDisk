@@ -5,35 +5,40 @@ struct FullDiskAccessView: View {
     @ObservedObject var controller: AppController
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("磁盘读取权限")
-                    .font(.title2.weight(.semibold))
-                Text("DailyDisk 不会绕过 macOS 安全机制。你需要主动授予“完全磁盘访问权限”。")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
-
-            accessStatus
-
-            VStack(alignment: .leading, spacing: 16) {
-                instruction(1, "打开系统设置", "进入“隐私与安全性 → 完全磁盘访问权限”。")
-                instruction(2, "启用 DailyDisk", "如果列表中没有应用，请添加实际安装的 DailyDisk.app（默认位于 ~/Applications）。")
-                instruction(3, "重新检查", "授权后请退出并重新打开 DailyDisk。部分系统保护区域仍可能不可读。")
-            }
-
+        SettingsGroup("完全磁盘访问权限") {
             HStack {
-                Button("打开完全磁盘访问设置") {
-                    controller.openFullDiskAccessSettings()
-                }
-                .buttonStyle(.borderedProminent)
-                Button("重新检查") {
-                    Task { await controller.refresh() }
-                }
+                accessStatus
+                Spacer()
+                Button("重新检测") { Task { await controller.refresh() } }
+                    .disabled(controller.isRefreshing)
             }
-            Spacer()
+            Divider()
+            SettingsNote("授权后，部分系统保护区域仍可能无法读取。实际覆盖范围以每次检查报告为准。")
         }
-        .padding(32)
+        if controller.fullDiskAccess.status == .likelyGranted {
+            DisclosureGroup("如何管理磁盘权限") { instructions.padding(.top, 14) }
+                .card(padding: 16)
+        } else {
+            SettingsGroup("如何开启权限") {
+                instructions
+            }
+        }
+    }
+
+    private var instructions: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            instruction(1, "打开系统设置", "进入“隐私与安全性 → 完全磁盘访问权限”。")
+            instruction(2, "启用 DailyDisk", "如果列表中没有应用，请添加当前安装的 DailyDisk.app。")
+            if Bundle.main.bundleURL.pathExtension == "app" {
+                Text((Bundle.main.bundleURL.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .padding(.leading, 42).textSelection(.enabled)
+            }
+            instruction(3, "重新打开 DailyDisk", "修改授权后请退出应用并重新打开，再检测访问权限。")
+            Button("打开完全磁盘访问设置") { controller.openFullDiskAccessSettings() }
+                .buttonStyle(.borderedProminent)
+                .padding(.leading, 42)
+        }
     }
 
     private var accessStatus: some View {
@@ -44,7 +49,7 @@ struct FullDiskAccessView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(statusTitle)
                     .font(.headline)
-                Text(statusDetail)
+                Text(statusDetail).font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
@@ -89,6 +94,10 @@ struct FullDiskAccessView: View {
     }
 
     private var statusDetail: String {
-        "可访问 \(controller.fullDiskAccess.accessiblePaths.count) 项，拒绝 \(controller.fullDiskAccess.deniedPaths.count) 项。最终覆盖率以扫描报告为准。"
+        let probe = controller.fullDiskAccess
+        if probe.status == .inconclusive {
+            return "检测结果不足以确认权限，请重新检测或查看系统设置。"
+        }
+        return "可访问 \(probe.accessiblePaths.count) 项，拒绝 \(probe.deniedPaths.count) 项。"
     }
 }

@@ -6,9 +6,9 @@ import Testing
 
 /// Write the schema 8 ledger shape through a separate connection, including
 /// duplicate fields that a current writer would no longer store in payload_json.
-private func legacySnapshot(
+func legacySnapshot(
     _ fixture: StoreFixture, baseline: BaselineResult, newDevice: UInt64 = 41, count: Int = 4,
-    includeRealChanges: Bool = false
+    includeRealChanges: Bool = false, generatedAt: Double = 42
 ) throws -> ReportCommit {
     let db = try SQLiteDatabase(url: fixture.databaseURL)
     let run = ScanRun.ID()
@@ -68,7 +68,7 @@ private func legacySnapshot(
         return changes
     }
     let report = try DailyReport(
-        runID: run, generatedAt: Date(timeIntervalSince1970: 42), storageDomainID: sample.storageDomainID,
+        runID: run, generatedAt: Date(timeIntervalSince1970: generatedAt), storageDomainID: sample.storageDomainID,
         accounting: SpaceAccounting.summarize(
             changes: changes, scope: fixture.scope, previousSample: baseline.sample, currentSample: sample),
         reconciliation: nil,
@@ -93,7 +93,7 @@ func repairPublishedRemount(newDevice: UInt64) async throws {
     #expect(try db.scalarInt64("PRAGMA user_version") == 8)
     #expect(try db.spaceUsage().removedDevicePairs == 0)
     try await fixture.store.prepare()
-    #expect(try db.scalarInt64("PRAGMA user_version") == 9)
+    #expect(try db.scalarInt64("PRAGMA user_version") == Int64(DailyDiskSchema.currentVersion))
     try await fixture.store.maintainSpace(availableBytes: { Int64.max })
     #expect(try db.scalarInt64("SELECT COUNT(*) FROM change_ledger") == 16)
     try await fixture.store.commitReport(commit)
@@ -123,7 +123,8 @@ func repairPublishedRemount(newDevice: UInt64) async throws {
     #expect(try db.scalarInt64("SELECT COUNT(*) FROM change_ledger") == 8)
     #expect(try db.scalarInt64("SELECT COUNT(*) FROM storage_samples") == 2)
     #expect(try await fixture.store.state(for: fixture.volume.id)?.checkpoint == baseline.checkpoint)
-    #expect(try await reader.report(runID: commit.runID) == commit.report)
+    #expect(try await reader.report(runID: commit.runID) == commit.report.replacingPathRanking(ranking))
+    #expect(try await fixture.store.report(runID: commit.runID, storageDomainID: domain) == commit.report)
     #expect(try await reader.verify().isHealthy)
 }
 

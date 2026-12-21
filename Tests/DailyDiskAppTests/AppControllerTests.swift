@@ -1,10 +1,12 @@
+import AppKit
 import DailyDiskCore
-import DailyDiskPlatform
-import DailyDiskStore
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import DailyDiskApp
+@testable import DailyDiskPlatform
+@testable import DailyDiskStore
 
 private struct AppAccessProbe: FullDiskAccessProbing {
     func probe() async -> FullDiskAccessProbeResult {
@@ -29,11 +31,12 @@ private struct AppVolumeDiscovery: VolumeDiscovering {
 }
 
 private final class AppRegistrationService: LaunchAgentRegistrationServicing, @unchecked Sendable {
-    let value: LaunchAgentStatus
+    private let lock = NSLock()
+    private var value: LaunchAgentStatus
     init(_ value: LaunchAgentStatus) { self.value = value }
-    func status() -> LaunchAgentStatus { value }
-    func register() throws {}
-    func unregister() throws {}
+    func status() -> LaunchAgentStatus { lock.withLock { value } }
+    func register() throws { lock.withLock { value = .enabled } }
+    func unregister() throws { lock.withLock { value = .notRegistered } }
 }
 
 private actor AppLaunchctlProbe: ProcessRunning {
@@ -96,6 +99,7 @@ private func makeController(
         ),
         controlStore: control,
         inspectionService: RuntimeInspectionService(databaseURL: databaseURL),
+        dataResetter: DailyDiskDataResetter(testDataRootURL: databaseURL.deletingLastPathComponent()),
         pollingInterval: .seconds(60), now: now
     )
 }
@@ -309,6 +313,9 @@ func appControllerCancellationBoundary() async throws {
         return
     }
     #expect(progress.phase == .committing)
+    await finishingController.uninstallDailyRun()
+    #expect(finishingController.actionMessage == nil)
+    #expect(finishingController.errorMessage != nil)
     await finishingController.cancelScan()
     #expect(try await finishingControl.latestProgress()?.phase == .committing)
     await finishingController.stopCurrentHelper()
@@ -414,6 +421,126 @@ func appSpaceMaintenanceReconnect() async throws {
     #expect(summary.completedDomainCount == 0)
 }
 
+@Test("Two scheduled runs can finish entirely between GUI polls, including while the Mac sleeps")
+@MainActor
+func terminalBetweenPolls() async throws {
+    let root = appControlRoot()
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let control = try RunControlStore(rootURL: root)
+    let controller = makeController(
+        control: control, databaseURL: root.deletingLastPathComponent().appendingPathComponent("missing.sqlite"))
+    for index in 0..<2 {
+        let start = Date(timeIntervalSince1970: 500.75 + Double(index) * 86400)
+        let scheduled = try DailyDiskRunRequest(createdAt: start)
+        try await control.beginScheduledRun(scheduled)
+        try await control.complete(
+            DailyDiskRunSummary(
+                requestID: scheduled.requestID, trigger: .scheduled, terminalState: .failed,
+                startedAt: start, finishedAt: start.addingTimeInterval(3.5), completedDomainCount: 0,
+                failedDomainCount: 1, reportRunIDs: [], errorCategory: index == 0 ? .database : .insufficientSpace))
+        await controller.refreshScanState()
+        #expect(controller.scanState == .failed(.scanFailed))
+        #expect((controller.errorMessage != nil) == (index == 1))
+    }
+}
+
+@Test("A stale busy terminal does not permanently disable checking and updates")
+@MainActor
+func writerBusyAfterRelease() async throws {
+    let root = appControlRoot()
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let control = try RunControlStore(rootURL: root)
+    let url = root.deletingLastPathComponent().appendingPathComponent("DailyDisk.sqlite")
+    var writer: SQLiteInventoryStore? = try SQLiteInventoryStore(databaseURL: url)
+    try await writer?.prepare()
+    let controller = makeController(control: control, databaseURL: url)
+    let request = try DailyDiskRunRequest()
+    try await control.beginScheduledRun(request)
+    try await control.complete(
+        DailyDiskRunSummary(
+            requestID: request.requestID, trigger: .scheduled, terminalState: .blockedByWriter,
+            startedAt: request.createdAt, finishedAt: Date(), completedDomainCount: 0,
+            failedDomainCount: 0, reportRunIDs: []))
+    await controller.refreshScanState()
+    #expect(controller.scanState == .externalWriter)
+    writer = nil
+    await controller.refresh()
+    #expect(!controller.scanState.isActive)
+    #expect(controller.softwareUpdateBlockReason == nil)
+}
+
+@Test("Reset rechecks the helper before removal and clears stale storage and disclosure on success")
+@MainActor
+func safeGUIReset() async throws {
+    let parent = appControlRoot().deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let data = parent.appendingPathComponent("DailyDisk")
+    let url = data.appendingPathComponent("DailyDisk.sqlite")
+    let control = try RunControlStore(rootURL: data.appendingPathComponent("Control"))
+    var writer: SQLiteInventoryStore? = try SQLiteInventoryStore(databaseURL: url)
+    try await writer?.prepare()
+    writer = nil
+    try await control.setDetailRetention(.ninetyDays)
+    let process = AppLaunchctlProbe()
+    let controller = makeController(control: control, databaseURL: url, process: process)
+    await controller.refresh()
+    await controller.refreshSpaceUsage()
+    #expect(controller.spaceUsage != nil)
+    controller.setReportPathDisclosure(true)
+    await process.setRunning(true)
+    await controller.stopCurrentHelper()
+    await controller.resetHistory()
+    #expect(controller.launchAgentStatus == .enabled)
+    #expect(FileManager.default.fileExists(atPath: url.path))
+    #expect(await process.requests.allSatisfy { $0.arguments.first == "print" })
+    await process.setRunning(false)
+    await controller.resetHistory()
+    #expect(controller.launchAgentStatus == .notRegistered)
+    #expect(!FileManager.default.fileExists(atPath: url.path))
+    #expect(controller.spaceUsage == nil && !controller.discloseReportPaths)
+    #expect(controller.detailRetention == .ninetyDays)
+    #expect(controller.errorMessage == nil)
+}
+
+@Test("A reader blocks reset before task removal, and an unreadable report does not block an explicit reset")
+@MainActor
+func resetWithMalformedReport() async throws {
+    let parent = appControlRoot().deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let data = parent.appendingPathComponent("DailyDisk")
+    let url = data.appendingPathComponent("DailyDisk.sqlite")
+    let control = try RunControlStore(rootURL: data.appendingPathComponent("Control"))
+    _ = try await expiredHistory(at: url)
+    do {
+        let lease = try ProcessLease(databaseURL: url)
+        defer { withExtendedLifetime(lease) {} }
+        try SQLiteDatabase(url: url).execute("UPDATE daily_reports SET payload_json=x'7b'")
+    }
+    let controller = makeController(control: control, databaseURL: url)
+    await controller.refresh()
+    #expect(controller.errorMessage != nil)
+    do {
+        let writer = try SQLiteInventoryStore(databaseURL: url)
+        defer { withExtendedLifetime(writer) {} }
+        await controller.resetHistory()
+        #expect(controller.launchAgentStatus == .enabled)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(controller.errorMessage?.contains("数据库正在使用中") == true)
+    }
+    do {
+        let reader = try SQLiteReportStore(databaseURL: url)
+        defer { withExtendedLifetime(reader) {} }
+        await controller.resetHistory()
+        #expect(controller.launchAgentStatus == .enabled)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(controller.errorMessage?.contains("数据库正在使用中") == true)
+    }
+    await controller.resetHistory()
+    #expect(controller.launchAgentStatus == .notRegistered)
+    #expect(!FileManager.default.fileExists(atPath: url.path))
+    #expect(controller.errorMessage == nil)
+}
+
 @Test("Control initialization failures retain a safe diagnostic across refresh")
 @MainActor
 func controlInitializationDiagnostic() async {
@@ -425,6 +552,8 @@ func controlInitializationDiagnostic() async {
     await controller.refreshScanState()
     #expect(controller.scanState == .failed(.controlChannel))
     #expect(controller.controlDiagnostic == "initialization: posix(code: 13)")
+    await controller.refreshDetailRetention()
+    #expect(controller.detailPreferenceError != nil)
 }
 
 @Test("Control diagnostics never disclose arbitrary paths or error descriptions")
@@ -570,4 +699,226 @@ func terminalPollingReleasesUpdateGate() async throws {
     #expect(await process.requests.count == checksAfterExit)
     await controller.refresh()
     #expect(controller.softwareUpdateBlockReason == nil)
+}
+
+@Test("Detail lifetime changes require confirmation only for shorter or previously unset lifetimes")
+@MainActor
+func detailRetentionSettings() async throws {
+    for old in [nil] + DetailRetention.allCases.map(Optional.some) {
+        for policy in DetailRetention.allCases {
+            let oldDays = old == nil || old == .forever ? Int.max : old?.rawValue ?? 0
+            #expect(policy.shortens(old) == (policy != .forever && policy.rawValue < oldDays))
+        }
+    }
+    let root = appControlRoot()
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let control = try RunControlStore(rootURL: root)
+    let databaseURL = root.deletingLastPathComponent().appendingPathComponent("test.sqlite")
+    let controller = makeController(control: control, databaseURL: databaseURL)
+    await controller.refreshDetailRetention()
+    #expect(controller.detailRetention == .thirtyDays)
+    #expect(try await control.detailRetention() == nil)
+    let store = try SQLiteInventoryStore(databaseURL: databaseURL)
+    try await store.prepare()
+    try await store.begin(run: ScanRun(kind: .full, reason: .manual, status: .running, startedAt: Date()))
+    await controller.refreshDetailRetention()
+    #expect(controller.detailRetention == nil)
+    await controller.saveDetailRetention(.ninetyDays)
+    #expect(controller.detailRetention == .ninetyDays)
+    try await control.enqueue(DailyDiskRunRequest())
+    await controller.saveDetailRetention(.sevenDays)
+    #expect(controller.detailPreferenceError != nil)
+    #expect(try await control.detailRetention() == .ninetyDays)
+    await controller.refreshDetailRetention()
+    #expect(controller.detailPreferenceError == nil)
+    #expect(controller.detailRetention == .ninetyDays)
+}
+
+private func expiredHistory(at url: URL, multipleDays: Bool = false) async throws
+    -> (ScanRun.ID, StorageDomain.ID, RelativePath)
+{
+    let store = try SQLiteInventoryStore(databaseURL: url)
+    try await store.prepare()
+    let db = try SQLiteDatabase(url: url)
+    try db.execute(
+        """
+        INSERT INTO storage_domains VALUES('test','test','Test',1);
+        INSERT INTO volumes(id,storage_domain_id,device_id,mount_path,display_name,role,is_internal,
+          is_removable,is_read_only,supports_persistent_events,topology_fingerprint,inventory_mode)
+        VALUES('v','test',1,'/test','Data','data',1,0,0,1,'test','full');
+        """)
+    let first = ScanRun.ID()
+    let domain = StorageDomain.ID("test")
+    let path = try RelativePath(validating: Data([0x61, 0x2f, 0xfe]))
+    let volume = MonitoredVolume.ID("v")
+    let encoder = JSONEncoder()
+    let change = try ChangeRecord(
+        runID: first, volumeID: volume,
+        objectIdentity: FileIdentity(volumeID: volume, deviceID: 1, inode: UInt64.max),
+        kind: .snapshotAddition, pathBefore: nil, pathAfter: path,
+        effect: .objectTransition(before: nil, after: FileFootprint(logicalBytes: 200, allocatedBytes: 4096)))
+    for index in 0...32 {
+        let run = index == 0 ? first : ScanRun.ID()
+        let id = run.rawValue.uuidString
+        let time = 100 + index * (multipleDays ? 86400 : 1)
+        let bytes: Int64 = index == 0 ? 4096 : 0
+        let original = try DailyReport(
+            runID: run, generatedAt: Date(timeIntervalSince1970: Double(time)),
+            storageDomainID: domain,
+            accounting: AccountingSummary(
+                snapshotComparedDelta: bytes, eventAttributedDelta: 0, reconciliationCorrection: 0,
+                reconciledIndexedDelta: bytes, dailyDiskOverheadDelta: 0, physicalUsedDelta: bytes,
+                physicalUnattributedDelta: 0),
+            reconciliation: nil,
+            coverage: ScanCoverage(
+                visitedPathCount: 1, indexedObjectCount: 1, unreadablePathCount: 0, transientErrorCount: 0),
+            largestGrowth: [], largestShrinkage: [], diagnostics: [])
+        try db.execute(
+            """
+            INSERT INTO scan_runs(id,kind,reason,status,started_at,finished_at)
+            VALUES('\(id)','full','dailySchedule','succeeded',1,\(time));
+            INSERT INTO storage_samples(run_id,storage_domain_id,sampled_at,capacity_bytes,used_bytes,available_bytes)
+            VALUES('\(id)','test',\(time),8192,4096,4096);
+            """)
+        let report = try db.prepare(
+            """
+            INSERT INTO daily_reports VALUES('\(id)','test',\(time),0,0,\(bytes),0,\(bytes),0,?,\(bytes),\(time))
+            """)
+        try report.bind(encoder.encode(original), at: 1)
+        _ = try report.step()
+    }
+    let ledger = try db.prepare(
+        """
+        INSERT INTO change_ledger(run_id,volume_id,kind,source,path_after,logical_delta,allocated_delta,classification,payload_json)
+        VALUES(?,'v','snapshotAddition','snapshotComparison',?,200,4096,'ordinary',?)
+        """)
+    try ledger.bind(first.rawValue.uuidString, at: 1)
+    try ledger.bind(path.bytes, at: 2)
+    try ledger.bind(LedgerPayload.encode(change, encoder: encoder), at: 3)
+    _ = try ledger.step()
+    try await store.maintainSpace(detailRetention: .thirtyDays, availableBytes: { Int64.max })
+    #expect(try db.scalarInt64("SELECT COUNT(*) FROM change_ledger") == 0)
+    return (first, domain, path)
+}
+
+@Test("Older reports survive expiry in history, notification navigation and JSON export")
+@MainActor
+func detailRetentionHistoryExport() async throws {
+    let root = appControlRoot()
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let control = try RunControlStore(rootURL: root)
+    let url = root.deletingLastPathComponent().appendingPathComponent("DailyDisk.sqlite")
+    let (first, domain, path) = try await expiredHistory(at: url)
+    let service = RuntimeInspectionService(databaseURL: url)
+    // Notification delivery can race the first foreground refresh. The target
+    // is outside the first page and must not change the paging cursor.
+    let cold = makeController(control: control, databaseURL: url)
+    await cold.openNotificationReport(first.rawValue)
+    #expect(cold.selectedReport?.runID == first)
+    await cold.refresh()
+    #expect(cold.selectedReport?.runID == first)
+    #expect(cold.additionalHistoryReport?.runID == first)
+    #expect(cold.reports.count == 30 && cold.canLoadOlderReports)
+    await cold.loadOlderReports()
+    #expect(cold.additionalHistoryReport == nil)
+    #expect(cold.reports.count == 33 && cold.reports.last?.runID == first)
+    cold.setReportPathDisclosure(true)
+    #expect(await !cold.openNotificationReport(UUID()))
+    #expect(!cold.discloseReportPaths)
+    #expect(cold.selectedReport?.runID == first)
+    #expect(cold.errorMessage != nil)
+    let controller = makeController(control: control, databaseURL: url)
+    await controller.refresh()
+    #expect(controller.needsRetentionChoice)
+    #expect(controller.reports.count == 30 && controller.canLoadOlderReports)
+    await controller.loadOlderReports()
+    #expect(controller.reports.count == 33 && !controller.canLoadOlderReports)
+    let oldest = try #require(controller.reports.last)
+    #expect(oldest.runID == first)
+    #expect(oldest.pathRanking?.growth.first?.path == path)
+    #expect(oldest.pathRanking?.directoryGrowth.contains { $0.path.bytes == Data([0x61]) } == true)
+    controller.setReportPathDisclosure(true)
+    await controller.openNotificationReport(first.rawValue)
+    #expect(controller.selectedReport == oldest)
+    #expect(!controller.discloseReportPaths)
+    let latest = try #require(controller.latestReport)
+    #expect(try await controller.expiredDetailDays(for: oldest) == 30)
+    #expect(try await controller.expiredDetailDays(for: latest) == nil)
+    controller.setReportPathDisclosure(true)
+    controller.enterHistory(with: latest)
+    #expect(controller.selectedReport?.reportIdentity == latest.reportIdentity)
+    #expect(!controller.discloseReportPaths)
+    controller.selectReport(oldest)
+    let page = try await controller.reportChangePage(oldest, afterSequence: 0, filter: .all)
+    #expect(page.expiredAfterDays == 30)
+    let data = try #require(try await service.reportJSON(runID: first, storageDomainID: domain))
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    #expect(try decoder.decode(DailyReport.self, from: data) == oldest)
+    await controller.saveDetailRetention(.forever)
+    #expect(!controller.needsRetentionChoice)
+}
+
+/// Requires a graphical macOS session. Never orders a window on screen or
+/// initializes the production app, LaunchAgent or notification manager.
+@Test(
+    "History reveals the selected notification, paged and trend rows in the native list",
+    .enabled(if: ProcessInfo.processInfo.environment["DAILYDISK_RUN_GUI_TESTS"] == "1"))
+@MainActor
+func historyListVisibility() async throws {
+    _ = NSApplication.shared
+    let root = appControlRoot()
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let control = try RunControlStore(rootURL: root)
+    let url = root.deletingLastPathComponent().appendingPathComponent("DailyDisk.sqlite")
+    let (first, _, _) = try await expiredHistory(at: url, multipleDays: true)
+    let controller = makeController(control: control, databaseURL: url)
+    await controller.refresh()
+    try #require(await controller.openNotificationReport(first.rawValue))
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 700, height: 600), styleMask: [.borderless],
+        backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+    let host = NSHostingView(rootView: HistoryView(controller: controller).frame(width: 700, height: 600))
+    window.contentView = host
+    func table(in view: NSView) -> NSTableView? {
+        if let list = view as? NSTableView { return list }
+        for child in view.subviews {
+            if let list = table(in: child) { return list }
+        }
+        return nil
+    }
+    func checkVisible(_ expectedRow: Int) async throws {
+        for _ in 0..<60 {
+            host.layoutSubtreeIfNeeded()
+            if let list = table(in: host), list.selectedRow == expectedRow,
+                list.visibleRect.contains(list.rect(ofRow: expectedRow))
+            {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(35))
+        }
+        guard let list = table(in: host) else {
+            Issue.record("Missing history list for row \(expectedRow)")
+            return
+        }
+        let actual = list.selectedRow
+        let count = list.numberOfRows
+        let target = expectedRow < count ? list.rect(ofRow: expectedRow) : .zero
+        Issue.record(
+            "Expected row \(expectedRow) at \(target), selected \(actual) of \(count), visible \(list.visibleRect)")
+    }
+    try await checkVisible(0)
+    await controller.loadOlderReports()
+    try #require(controller.reports.count == 33)
+    try await checkVisible(32)
+    controller.enterHistory(with: controller.reports[13])
+    try await checkVisible(13)
+    controller.enterHistory(with: controller.reports[27])
+    try await checkVisible(27)
+    #expect(!controller.discloseReportPaths)
 }

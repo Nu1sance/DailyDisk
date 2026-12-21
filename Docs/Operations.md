@@ -29,7 +29,7 @@ The task runs in the logged-in user's domain. It is not a power-on/wake schedule
 
 ## GUI-first manual operation
 
-Use **概览 → 立即检查** for an unconditional user-requested run. The app starts or attaches to `DailyDiskAgent` without killing it, displays phase/count/elapsed progress, and can be closed safely. Reopening reads persistent progress from the private Control directory. Manual requests bypass automatic deduplication but use today’s published-full state to choose full versus incremental; **设置 → 通用 → 重新完整检查磁盘** explicitly forces full inventory.
+Use **概览 → 立即检查** for an unconditional user-requested run. The app starts or attaches to `DailyDiskAgent` without killing it, displays phase/count/elapsed progress, and can be closed safely. Reopening reads persistent progress from the private Control directory. Manual requests bypass automatic deduplication but use today’s published-full state to choose full versus incremental; **设置 → 诊断 → 高级操作 → 重新完整检查磁盘** explicitly forces full inventory.
 
 Use **取消检查** before commit. The helper stops FSEvents at a safe boundary, marks the run interrupted, clears staging/overlays, and preserves the prior baseline. During atomic commit/report publication the app displays **正在保存结果，请稍候。此阶段不可取消。**.
 
@@ -37,7 +37,7 @@ All ordinary inspection is in the GUI:
 
 - **概览** — one setup-aware primary action, immediate feedback, scan progress, latest result and growth sources
 - **历史** — report selection, session path disclosure, confirmed JSON export; advanced accounting is collapsed
-- **设置 → 通用 / 磁盘权限 / 诊断** — schedule, notifications, full recheck, reset, permissions and expert health information
+- **设置 → 通用 / 通知 / 数据与存储 / 磁盘权限 / 诊断** — schedule, notifications, full recheck, reset, permissions and expert health information
 
 Both scheduled and manual workers persist progress through the same owner-only Control protocol. A scheduled worker claims the channel only after acquiring the database writer lease; a simultaneous manual request takes priority. On restart, the persisted trigger chooses scheduled recovery or manual recovery. The progress protocol keeps its existing schema.
 
@@ -123,7 +123,7 @@ Default conditions include:
 
 The current source merges these conditions into successful completion notices for both manual and scheduled checks. There is no minimum change threshold or 24-hour suppression for completion notices. Notifications contain aggregate values only; denial/failure never invalidates a scan or report.
 
-Settings → General → Notifications provides completion, sound (default off) and unread badge toggles, a test notification and mark-all-read. Permissions include alerts, sounds and badges; existing users can request updated permissions and open system notification settings. Clicking a completion notice opens its report with paths hidden. Opening a history report marks it read; mere overview refresh does not. The badge counts unread reports within a bounded 1,024-report recent inbox. Turning off banners can retain badge updates. System Focus and per-feature notification settings determine actual presentation.
+Settings → Notifications provides completion, sound (default off) and unread badge toggles, a test notification and mark-all-read. The first authorization request includes alerts, sounds and badges. Once granted or denied, use **打开通知设置** to manage permissions. Clicking a completion notice opens its report with paths hidden. Opening a history report marks it read; mere overview refresh does not. The badge counts unread reports within a bounded 1,024-report recent inbox. Turning off banners can retain badge updates. System Focus and per-feature notification settings determine actual presentation.
 
 Private Control/notifications.json stores versioned preferences, recent IDs and submission status. After a persisted successful summary, helpers enqueue the report and claim the newest pending notice once. Natural restart recovers enqueue, but a crash after claim can lose a banner; no timer retry or backlog storm is introduced. Reset clears unread/receipt state while retaining preferences. Test notifications do not scan, change the unread count, or mark real reports read. This functionality is introduced in 0.2.5 build 20; it is not included in 0.2.4 build 19.
 
@@ -133,7 +133,7 @@ Unified Logging receives validated event identifiers only. Local JSONL logs acce
 
 ## Diagnostics
 
-Use the app's **诊断** screen for normal health checks. While a writer is active it shows “等待扫描完成” instead of attempting immutable verification. `dailydiskctl status/history/report/verify/diagnostics` remains available for automation, machine exit codes, and expert troubleshooting.
+Use the app's **诊断** screen for normal health checks. While a writer is active it shows “等待后台任务完成后再验证” instead of attempting immutable verification. `dailydiskctl status/history/report/verify/diagnostics` remains available for automation, machine exit codes, and expert troubleshooting.
 
 `verify` checks integrity, foreign keys, exact migration history, generation/checkpoint invariants, abandoned runs, and report payload/index consistency. Exit status:
 
@@ -145,7 +145,7 @@ Use the app's **诊断** screen for normal health checks. While a writer is acti
 
 ## Reset
 
-Use **设置 → 重置历史与基线**. After explicit confirmation, DailyDisk requires the LaunchAgent to be unregistered, proves helper and writer quiescence, acquires an exclusive stable reset lease, clears inactive control state, atomically detaches the fixed `Application Support/DailyDisk` root, preserves the control handshake, and deletes the database, baseline, reports, logs, and alert state. It never accepts an arbitrary path or follows a symlink.
+Use **设置 → 诊断 → 重置历史与基线**. After explicit confirmation, DailyDisk acquires an exclusive database lease before removing the daily task. If a reader or writer is using the database, wait for it to finish and retry. Reset can proceed even when the latest report is unreadable. DailyDisk checks for outstanding work and updates again before clearing inactive control state and replacing the fixed `Application Support/DailyDisk` root. It preserves the control handshake and preferences and deletes the database, baseline, reports, logs, and alert state. It never accepts an arbitrary path or follows a symlink.
 
 The next manual/scheduled run creates a new opening baseline. Full Disk Access and notification authorization are intentionally not revoked automatically.
 
@@ -185,15 +185,23 @@ A changed FSEvents journal UUID invalidates the saved cursor and requires full r
 
 ## Reclaiming DailyDisk data space
 
-Open **设置 → 诊断 → 数据占用**. **刷新占用** reads allocated managed-file space, internal reusable database space, and the last successful maintenance result. **回收数据库空间** sends a helper request; it preserves the active baseline and historical reports and does not scan files. The daily helper must be installed and approved, as for manual checks.
+Open **设置 → 数据与存储**. **刷新占用** reads allocated managed-file space, internal reusable database space, and the last successful maintenance result. **回收数据库空间… → 开始回收** sends a helper request. It preserves the active baseline and historical reports and does not scan files. The daily helper must be installed and approved, as for manual checks.
 
 Temporary free disk space is required (conservative check: twice the database logical size plus 1 GB). If insufficient, compaction is declined with an explicit message. Do not manually delete the SQLite/WAL files to free space. If a scan or report needs recovery, first run a normal check, then retry maintenance. Cleanup/compaction/verification can take minutes and cannot be cancelled after their boundary; the window can be closed and reopened safely. After a helper crash, the next invocation validates SQLite recovery; a manual maintenance request reports interruption rather than automatically repeating VACUUM.
 
 After a schema 9 upgrade, the next scheduled or manual helper invocation checks pre-upgrade full scans for duplicate remount entries before deciding whether today's scan is due. If publication must resume first, the next idle invocation handles cleanup. A disabled or unapproved helper cannot run maintenance. No reinstall, initial scan, history reset or manual compaction is needed. A large history may take several minutes to check and additional time to compact and verify. Closing the GUI is safe.
 
-In **设置 → 诊断 → 数据占用**, refresh to see the number of pairs removed and whether cleanup or compaction is pending. Less than 1 GB available defers the cleanup. When only compaction lacks space, freed pages can already be reused inside SQLite. Later checks retry automatically once space is available. An interrupted compaction is verified and respects the seven-day cooldown. After upgrading, retain a compatible app version because older writers cannot open schema 9.
+In **设置 → 数据与存储**, refresh to see the number of pairs removed and whether cleanup or compaction is pending. Less than 1 GB available defers the cleanup. When only compaction lacks space, freed pages can already be reused inside SQLite. Later checks retry automatically once space is available. An interrupted compaction is verified and respects the seven-day cooldown. After upgrading, retain a compatible app version because older writers reject newer schemas.
 
-Routine automatic compaction uses the 1 GB / 25% / seven-day thresholds. This does not make the helper resident. Daily full scanning needs temporary staging/WAL space and can reuse free pages; frequent compaction can force that space to be allocated and written again. Prefer measured free-page reuse rather than daily compression. “本轮自身增长” and “当前数据占用” refer to different times; maintenance never rewrites past accounting. Inventory shares parent/name nodes; the scanner reuses unchanged records; further ledger-retention changes require separate measurements and validation.
+Routine automatic compaction uses the 1 GB / 25% / seven-day thresholds. This does not make the helper resident. Daily full scanning needs temporary staging/WAL space and can reuse free pages; frequent compaction can force that space to be allocated and written again. Prefer measured free-page reuse rather than daily compression. “本轮自身增长” and “DailyDisk 当前占用” refer to different times; maintenance never rewrites past accounting. Inventory shares parent/name nodes and the scanner reuses unchanged records.
+
+### History and automatic deletion
+
+Use **设置 → 数据与存储 → 变化明细保留期限** or the **设置保留期限** shortcut on the overview when offered. New installations retain 30 days. Upgrades with existing history keep all details until a selection is made. Choose 7, 14, 30, 90, 180 days or 永久. Shortening asks for confirmation. A pending or active request blocks changes. The helper saves the new-install default before using it. Missing settings on upgrade or unreadable settings authorize no new expiry. Settings survive a history reset.
+
+Scheduled and manual checks run maintenance before the due decision, whenever recovery permits. Closing the app does not stop cleanup. The helper finishes any partially deleted report before starting another. A new lifetime cannot restore expired rows. The newest report for each domain stays detailed. Use **历史 → 加载更早的报告** to browse beyond 30 reports. Expired details show the lifetime in effect when deletion began. Summaries, path counts, rankings, trends and JSON export remain available. The separate file policy still keeps managed logs for 30 days and report directories for 400 days. Database summaries are retained until reset.
+
+Expiry makes database pages reusable. File size can stay unchanged until normal compaction or **设置 → 数据与存储 → 回收数据库空间**. That action alone does not start new age-based deletion. After the first schema 10 helper run, use a compatible app, helper and CLI.
 
 Upgrade the GUI and helper together and restart the GUI. Older writers may not read a newer database; keep the signing identity, bundle ID and installed path stable. This source change does not itself migrate or compact an installed user's database.
 
@@ -221,13 +229,21 @@ The helper exposes the cancellable **正在核对已删除的文件** phase afte
 
 ## Inspecting chart values and path visibility
 
+**概览 → 查看完整报告** opens the report on screen even after a different report was selected in history. The sidebar returns to the previous selection. Multiple reports from the same local day share a date heading, with separate time and delta rows. Growth and release counts jump to the corresponding rankings. **查看全部变化记录** opens the ledger near the summary. Expired reports show the retention period applied when deletion started.
+
 Hover over a scan column in the overview trend to see its report timestamp and signed physical change. A compact two-line overlay follows the pointer, stays within the chart bounds, and may overlap bars without reserving extra space, and its highlight fades briefly unless Reduce Motion is enabled. VoiceOver values remain available on each bar.
 
-The history toolbar shows current path visibility with text and an icon: “路径已隐藏” with eye.slash, or “路径已显示” with eye. Clicking the hidden state requires confirmation. Visibility is retained when selecting other dates within history. Switching between history and overview resets paths to hidden, as does opening a report from a notification. This state is not persisted across app launches; hiding paths is immediate.
+The overview rankings share a single path button. The history toolbar shows current path visibility with text and an icon: “路径已隐藏” with eye.slash, or “路径已显示” with eye. Clicking the hidden state requires confirmation. Visibility is retained when selecting other dates within history. Switching between history and overview resets paths to hidden, as does opening a report from a notification. This state is not persisted across app launches; hiding paths is immediate.
 
 Trend bars use blue for increases and gray for decreases; pointer selection changes either sign to a soft lemon yellow adapted for light and dark appearance. Moving away restores the original color.
 
 ## Background connection failures
+
+**复制脱敏诊断** copies the displayed inspection snapshot. To include full verification and table counts, run **验证数据库** first. Copying alone does not start a full database check.
+
+**数据库待升级** can appear immediately after an app update. The next manual or scheduled helper run upgrades the database. Keep the existing history and verify again afterwards. A damaged migration record or failed integrity check still requires investigation.
+
+Wait for the helper to finish before removing the daily task or resetting history. The app rechecks for a running process and outstanding requests at the time of removal. The stop button requires a cancellable request. After a writer conflict, the app allows retry once the writer exits.
 
 “无法连接后台任务” is a general control-channel failure, not proof that the helper launched or that Full Disk Access was denied. Settings → Diagnostics shows the most recent failure stage and a path-free category/code; Copy Sanitized Diagnostics includes it even if database inspection is unavailable. Distinguish initialization, request, launch, observation, update-state and registration failures. Preserve helper exit/crash evidence when investigating another machine; do not reset Control files or history based on this message alone.
 
@@ -253,4 +269,6 @@ This does not suppress journal loss, hard I/O errors, unsafe mount changes, inco
 
 ### Open history from the overview chart
 
-Double-clicking a trend column (including its date label and plot whitespace) opens the exact report by run/domain identity in history, not merely a matching date. History reveals the selected row with a short scroll animation and a brief entrance transition; Reduce Motion disables these animations. Single clicks retain their existing behavior, and entering history hides paths. Each chart report also exposes an accessible open action.
+An older report opened from a notification may appear above **最近的报告**. Loading earlier reports places it in chronological order once its page is reached. A missing notification target leaves the current view in place and hides paths.
+
+Double-clicking a trend column, including its date label and plot whitespace, opens the exact report by run and domain in history. History reveals the selected row with a short scroll animation and a brief entrance transition. An inactive window or Reduce Motion reveals it immediately. Single clicks retain their existing behavior, and entering history hides paths. Each chart report also exposes an accessible open action.

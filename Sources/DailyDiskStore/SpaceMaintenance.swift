@@ -50,6 +50,7 @@ extension SQLiteInventoryStore {
     public func maintainSpace(
         at now: Date = Date(),
         force: Bool = false,
+        detailRetention: DetailRetention = .forever,
         observer: any ScanProgressTracking = NoopScanProgressTracker(),
         availableBytes: (@Sendable () throws -> Int64)? = nil
     ) async throws {
@@ -81,7 +82,7 @@ extension SQLiteInventoryStore {
             if force { throw SpaceMaintenanceError.insufficientSpace }
             return
         }
-        let cleaning = hasReuseHistory || hasRepair
+        var cleaning = hasReuseHistory || hasRepair
         if cleaning { try await observer.transition(to: .cleaningRetiredInventory, mode: nil) }
         try pruneReuseHistory(at: now)
         let initialUsage = try database.spaceUsage()
@@ -98,6 +99,15 @@ extension SQLiteInventoryStore {
                 try await observer.transition(to: .preparing, mode: nil)
                 return
             }
+        }
+        let candidates = try database.detailCandidates(at: now, retention: detailRetention)
+        if !candidates.isEmpty, try availableSpace() >= policy.spaceReserve {
+            if !cleaning && expired.isEmpty {
+                try await observer.transition(to: .cleaningRetiredInventory, mode: nil)
+                cleaning = true
+            }
+            guard try maintenanceIsIdle() else { throw SpaceMaintenanceError.recoveryPending }
+            try database.maintainReportDetails(candidates) { try availableSpace() >= policy.spaceReserve }
         }
         let usage = try database.spaceUsage()
         let repairCompaction = usage.deviceCompactionPending
@@ -294,6 +304,14 @@ extension SQLiteInventoryStore {
         while try reports.step() {
             guard let payload = reports.columnData(0) else { throw SpaceMaintenanceError.verificationFailed }
             digest.update(data: payload)
+        }
+        let details = try database.prepare(
+            """
+            SELECT run_id, storage_domain_id, ranking_json, expired_after_days, summary_digest
+            FROM report_detail_state ORDER BY run_id, storage_domain_id
+            """)
+        while try details.step() {
+            for column: Int32 in 0...4 { digest.update(data: details.columnData(column) ?? Data()) }
         }
         values.append(digest.finalize().description)
         return values

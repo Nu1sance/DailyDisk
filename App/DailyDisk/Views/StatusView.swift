@@ -6,6 +6,7 @@ import SwiftUI
 struct StatusView: View {
     @ObservedObject var controller: AppController
     var showHistory: () -> Void = {}
+    var showSettings: () -> Void = {}
     @State private var confirmDisclosure = false
 
     var body: some View {
@@ -17,6 +18,13 @@ struct StatusView: View {
                     banner(error, icon: "exclamationmark.triangle.fill", color: Theme.warning)
                 }
                 if !controller.scanState.isActive { setupOrOutcome }
+                if controller.needsRetentionChoice && !controller.scanState.isActive {
+                    HStack {
+                        Text("当前保留全部变化明细。可设置自动清理期限，历史报告摘要将一直保留。")
+                        Spacer()
+                        Button("设置保留期限", action: showSettings)
+                    }.font(.callout)
+                }
                 if let report = controller.latestReport {
                     result(report)
                 } else if !controller.scanState.isActive {
@@ -57,7 +65,7 @@ struct StatusView: View {
             Button("显示路径") { controller.setReportPathDisclosure(true) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("路径可能包含私人文件名，仅在本次应用会话中显示。")
+            Text("路径可能包含用户名和私人文件名。进入历史时会自动隐藏。")
         }
     }
 
@@ -139,8 +147,11 @@ struct StatusView: View {
                 banner("检查未完成", failureDetail(failure), icon: "exclamationmark.triangle.fill", color: Theme.warning)
             case .succeeded(let summary):
                 if summary.terminalState == .maintenanceCompleted {
-                    Label("空间维护已完成，可在设置的诊断页查看占用。", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                    HStack {
+                        Label("空间维护已完成", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.positive)
+                        Spacer()
+                        Button("查看数据占用", action: showSettings)
+                    }
                 } else if controller.latestReport == nil
                     || !summary.reportRunIDs.contains(controller.latestReport!.runID.rawValue)
                 {
@@ -168,38 +179,44 @@ struct StatusView: View {
             if trend.count >= 2 {
                 VStack(spacing: 12) {
                     SectionHeader("最近 \(trend.count) 次检查") {
-                        Text("累计 \(signedBytes(trend.reduce(0) { $0 &+ ($1.accounting.physicalUsedDelta ?? 0) }))")
+                        let total = TrendChartView.cumulativeDelta(trend.compactMap(\.accounting.physicalUsedDelta))
+                        Text("累计 \(total.map(signedBytes) ?? "—")")
                     }
-                    TrendChartView(reports: trend, highlighted: report.reportIdentity) { selected in
-                        controller.setReportPathDisclosure(false)
-                        controller.selectReport(selected)
-                        showHistory()
-                    }
-                    .frame(height: 120)
+                    TrendChartView(reports: trend, highlighted: report.reportIdentity, openReport: openReport)
+                        .frame(height: 120)
                 }
             }
             if !report.isBaseline {
-                HStack(alignment: .top, spacing: 28) {
-                    VStack(spacing: 0) {
-                        SectionHeader("增长来源") { pathToggle(report) }
-                        ChangeSourceList(
-                            ranking: report.largestGrowth, includesAncestorRollups: report.pathRanking == nil,
-                            direction: .growth,
-                            disclosePaths: controller.discloseReportPaths
-                        )
-                        .id(report.reportIdentity)
+                VStack(spacing: 12) {
+                    HStack {
+                        Text("文件变化").font(.headline)
+                        Text("每组最多 5 项，条形按组内最大值缩放")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        pathToggle(report)
                     }
-                    .frame(maxWidth: .infinity)
-                    VStack(spacing: 0) {
-                        SectionHeader("释放空间")
-                        ChangeSourceList(
-                            ranking: report.largestShrinkage, includesAncestorRollups: report.pathRanking == nil,
-                            direction: .release,
-                            disclosePaths: controller.discloseReportPaths
-                        )
-                        .id(report.reportIdentity)
+                    HStack(alignment: .top, spacing: 28) {
+                        VStack(spacing: 0) {
+                            SectionHeader("增长来源")
+                            ChangeSourceList(
+                                ranking: report.largestGrowth, includesAncestorRollups: report.pathRanking == nil,
+                                direction: .growth,
+                                disclosePaths: controller.discloseReportPaths
+                            )
+                            .id(report.reportIdentity)
+                        }
+                        .frame(maxWidth: .infinity)
+                        VStack(spacing: 0) {
+                            SectionHeader("释放空间")
+                            ChangeSourceList(
+                                ranking: report.largestShrinkage, includesAncestorRollups: report.pathRanking == nil,
+                                direction: .release,
+                                disclosePaths: controller.discloseReportPaths
+                            )
+                            .id(report.reportIdentity)
+                        }
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(minWidth: 220, maxWidth: 320)
                 }
             }
             HStack(spacing: 12) {
@@ -211,26 +228,21 @@ struct StatusView: View {
                     .foregroundStyle(Theme.warning)
                 }
                 Spacer()
-                Button("查看完整报告", action: showHistory).buttonStyle(.link)
+                Button("查看完整报告") { openReport(report) }.buttonStyle(.link)
             }
             .font(.callout)
         }
     }
 
+    private func openReport(_ report: DailyReport) {
+        controller.enterHistory(with: report)
+        showHistory()
+    }
+
     @ViewBuilder
     private func pathToggle(_ report: DailyReport) -> some View {
         if !report.largestGrowth.isEmpty || !report.largestShrinkage.isEmpty {
-            Toggle(
-                "显示路径",
-                isOn: Binding(
-                    get: { controller.discloseReportPaths },
-                    set: { value in
-                        if value { confirmDisclosure = true } else { controller.setReportPathDisclosure(false) }
-                    }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.mini)
+            PathVisibilityButton(controller: controller) { confirmDisclosure = true }
         }
     }
 
@@ -251,14 +263,14 @@ struct StatusView: View {
     private func failureDetail(_ failure: AppScanFailure) -> String {
         switch failure {
         case .helperStopped: "后台任务没有继续运行。点击“重试检查”恢复，已保存的记录不受影响。"
-        case .launchAgentUnavailable: "后台检查尚未就绪，请检查“设置”中的每日运行状态。"
+        case .launchAgentUnavailable: "后台检查尚未就绪，请在“设置 → 通用”中查看每日检查状态。"
         case .controlChannel: "无法连接后台任务。请重新打开应用；如仍失败，可在“设置 → 诊断”查看详情。"
-        case .writerBusy: "另一个检查任务正在运行，请等待它完成。"
+        case .writerBusy: "上次检查时数据库正忙，已保存的记录不受影响。请重试检查。"
         case .scanFailed: "本次检查未能完成，上一份结果仍然保留。可重试，或在“设置 → 诊断”查看原因。"
         }
     }
 }
 
 func signedBytes(_ value: Int64) -> String {
-    (value > 0 ? "+" : "") + ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    (value > 0 ? "+" : "") + storageBytes(value)
 }

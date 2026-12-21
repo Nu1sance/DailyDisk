@@ -118,7 +118,8 @@ struct ChangeSourceList: View {
                 path: reversibleDisplayPath(source.path), description: sourceDescription(source.path))
         } else {
             Text("\(direction == .growth ? "增长" : "释放")来源 \(index + 1)")
-                + Text("  路径已隐藏").font(.caption).foregroundStyle(.secondary)
+                .foregroundStyle(.secondary)
+                .accessibilityValue("路径已隐藏")
         }
     }
 }

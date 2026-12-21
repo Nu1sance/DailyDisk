@@ -1,6 +1,23 @@
 import AppKit
 import SwiftUI
 
+struct PathVisibilityButton: View {
+    @ObservedObject var controller: AppController
+    let confirm: () -> Void
+
+    var body: some View {
+        let visible = controller.discloseReportPaths
+        Button {
+            if visible { controller.setReportPathDisclosure(false) } else { confirm() }
+        } label: {
+            Label(visible ? "路径已显示" : "路径已隐藏", systemImage: visible ? "eye" : "eye.slash")
+        }
+        .labelStyle(.titleAndIcon)
+        .accessibilityHint(visible ? "立即隐藏详细路径" : "确认后显示详细路径")
+        .help(visible ? "隐藏详细路径" : "显示详细路径")
+    }
+}
+
 /// Truncated rows never enter native text-selection mode. Full selection lives in a bounded popover.
 struct PathDisclosureView: View {
     let path: String
@@ -9,21 +26,38 @@ struct PathDisclosureView: View {
     @State private var presented = false
     @State private var hovering = false
 
+    static func split(_ path: String) -> (name: String, parent: String?) {
+        // A filename can begin with a combining mark, making the slash and
+        // the first scalar one Character. Split on the literal separator.
+        let scalars = path.unicodeScalars
+        guard let slash = scalars.lastIndex(of: "/"), scalars.index(after: slash) != scalars.endIndex else {
+            return (path, nil)
+        }
+        return (String(scalars[scalars.index(after: slash)...]), String(scalars[...slash]))
+    }
+
     var body: some View {
+        let parts = Self.split(path)
         Button {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { presented.toggle() }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                if let description {
-                    Text(description).font(.callout).foregroundStyle(.primary)
-                }
-                Text(path)
-                    .font(description == nil ? .callout.monospaced() : .caption.monospaced())
-                    .foregroundStyle(hovering || presented ? Theme.accent : description == nil ? .primary : .secondary)
-                    .lineLimit(2)
+                Text(parts.name)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hovering || presented ? Theme.accent : .primary)
+                    .lineLimit(1)
                     .truncationMode(.middle)
-                    .textSelection(.disabled)
+                if let parent = parts.parent {
+                    Text(description.map { "\($0) · \(parent)" } ?? parent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if let description {
+                    Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
+            .textSelection(.disabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }

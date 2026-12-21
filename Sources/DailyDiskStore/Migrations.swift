@@ -2,7 +2,7 @@ import DailyDiskCore
 import Foundation
 
 public enum DailyDiskSchema {
-    public static let currentVersion = 9
+    public static let currentVersion = 10
     public static let expectedMigrations: [(version: Int, name: String)] = [
         (1, "initial"),
         (2, "one_full_volume_per_domain"),
@@ -13,6 +13,7 @@ public enum DailyDiskSchema {
         (7, "daily_full_reports"),
         (8, "full_inventory_reuse"),
         (9, "device_identity_repair"),
+        (10, "report_details"),
     ]
 }
 
@@ -41,6 +42,7 @@ enum DatabaseMigrator {
         Migration(version: 7, name: "daily_full_reports", resourceName: "007_daily_full_reports"),
         Migration(version: 8, name: "full_inventory_reuse", resourceName: "008_full_inventory_reuse"),
         Migration(version: 9, name: "device_identity_repair", resourceName: "009_device_identity_repair"),
+        Migration(version: 10, name: "report_details", resourceName: "010_report_details"),
     ]
 
     static func migrate(

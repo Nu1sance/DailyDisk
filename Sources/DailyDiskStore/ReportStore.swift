@@ -23,6 +23,14 @@ public struct DatabaseVerification: Codable, Equatable, Sendable {
     public let reportPayloadViolationCount: Int
     public let writerIsActive: Bool
 
+    /// A matching historical migration prefix still requires the helper to
+    /// upgrade it. Full verification is only valid for the current version.
+    public var isAwaitingMigration: Bool {
+        schemaVersion >= 7 && schemaVersion < expectedSchemaVersion
+            && integrityCheck == "ok" && foreignKeyViolationCount == 0
+            && invariantViolationCount == 0 && !writerIsActive
+    }
+
     public var isHealthy: Bool {
         integrityCheck == "ok"
             && foreignKeyViolationCount == 0
@@ -67,6 +75,17 @@ public final class DatabaseResetLease: @unchecked Sendable {
 }
 
 public actor SQLiteReportStore {
+    /// Read just the expiry marker for the header. Page reads recheck it in their own snapshot.
+    public func expiredDetailDays(runID: ScanRun.ID, storageDomainID: StorageDomain.ID) throws -> Int? {
+        guard try hasDetailState else { return nil }
+        let state = try database.prepare(
+            "SELECT expired_after_days FROM report_detail_state WHERE run_id=? AND storage_domain_id=?")
+        try state.bind(runID.rawValue.uuidString, at: 1)
+        try state.bind(storageDomainID.rawValue, at: 2)
+        guard try state.step(), !state.columnIsNull(0) else { return nil }
+        return Int(state.columnInt64(0))
+    }
+
     /// Published ledger rows, bounded by (run_id, sequence). No OFFSET,
     /// temporary materialized table, persistent cursor or database write.
     public func reportChangePage(
@@ -75,6 +94,13 @@ public actor SQLiteReportStore {
     ) throws -> ReportChangePage {
         guard afterSequence >= 0, limit > 0, limit <= 1024 else {
             throw StoreInvariantError.corruptStoredValue("Invalid change page boundary")
+        }
+        // A single short read snapshot binds the expiry marker to this page,
+        // even when a writer commits the first deletion batch concurrently.
+        try database.execute("BEGIN DEFERRED")
+        defer { try? database.execute("ROLLBACK") }
+        if let days = try expiredDetailDays(runID: runID, storageDomainID: storageDomainID) {
+            return ReportChangePage(entries: [], nextSequence: nil, expiredAfterDays: days)
         }
         let predicate: String
         switch filter {
@@ -118,6 +144,11 @@ public actor SQLiteReportStore {
             try Task.checkCancellation()
             let page = try reportChangePage(
                 runID: runID, storageDomainID: storageDomainID, afterSequence: cursor, limit: 1024)
+            if page.expiredAfterDays != nil {
+                guard let ranking = try await report(runID: runID, storageDomainID: storageDomainID)?.pathRanking
+                else { throw StoreInvariantError.corruptStoredValue("Missing retained ranking") }
+                return ranking
+            }
             for entry in page.entries { try builder.append(entry.change) }
             guard let next = page.nextSequence else { break }
             cursor = next
@@ -232,15 +263,22 @@ public actor SQLiteReportStore {
         return try decodeReportRow(statement)
     }
 
-    public func recentReports(limit: Int = 30) async throws -> [DailyReport] {
+    public func recentReports(limit: Int = 30, before cursor: DailyReport? = nil) async throws -> [DailyReport] {
         guard limit > 0 else { return [] }
+        let predicate = cursor == nil ? "" : "WHERE (generated_at,run_id,storage_domain_id) < (?2,?3,?4)"
         let statement = try database.prepare(
             """
             SELECT run_id, storage_domain_id, payload_json FROM daily_reports
-            ORDER BY generated_at DESC, run_id DESC LIMIT ?
+            \(predicate)
+            ORDER BY generated_at DESC, run_id DESC, storage_domain_id DESC LIMIT ?1
             """
         )
         try statement.bind(Int64(limit), at: 1)
+        if let cursor {
+            try statement.bind(cursor.generatedAt.timeIntervalSince1970, at: 2)
+            try statement.bind(cursor.runID.rawValue.uuidString, at: 3)
+            try statement.bind(cursor.storageDomainID.rawValue, at: 4)
+        }
         var reports: [DailyReport] = []
         while try statement.step() { reports.append(try decodeReportRow(statement)) }
         return reports
@@ -355,7 +393,7 @@ public actor SQLiteReportStore {
             try database.scalarInt64(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
             ) == 1
-        var schemaValid = false
+        var metadataMatches = false
         if hasMetadata {
             let metadata = try database.prepare("SELECT version, name FROM schema_metadata ORDER BY version")
             var rows: [(Int, String)] = []
@@ -363,20 +401,21 @@ public actor SQLiteReportStore {
                 guard let name = metadata.columnText(1) else { continue }
                 rows.append((Int(metadata.columnInt64(0)), name))
             }
-            schemaValid =
-                rows.elementsEqual(DailyDiskSchema.expectedMigrations) {
+            metadataMatches =
+                schemaVersion > 0 && schemaVersion <= DailyDiskSchema.currentVersion
+                && rows.elementsEqual(DailyDiskSchema.expectedMigrations.prefix(schemaVersion)) {
                     $0.0 == $1.version && $0.1 == $1.name
-                } && schemaVersion == DailyDiskSchema.currentVersion
+                }
         }
         let writerIsActive =
             isStrictReadOnly
             ? false
             : ProcessLease.isWriterActive(databaseURL: database.url)
-        guard schemaValid else {
+        guard metadataMatches, schemaVersion == DailyDiskSchema.currentVersion else {
             return DatabaseVerification(
                 integrityCheck: integrity,
                 foreignKeyViolationCount: foreignKeys,
-                invariantViolationCount: 1,
+                invariantViolationCount: metadataMatches ? 0 : 1,
                 abandonedRunCount: 0,
                 schemaVersion: schemaVersion,
                 expectedSchemaVersion: DailyDiskSchema.currentVersion,
@@ -427,6 +466,9 @@ public actor SQLiteReportStore {
             "snapshot_observations", "snapshot_samples", "daily_reports", "scan_errors", "settings",
         ]
         var counts: [String: Int64] = [:]
+        if try hasDetailState {
+            counts["report_detail_state"] = try database.scalarInt64("SELECT COUNT(*) FROM report_detail_state")
+        }
         for table in tables {
             counts[table] = try database.scalarInt64("SELECT COUNT(*) FROM \(table)") ?? 0
         }
@@ -510,51 +552,72 @@ public actor SQLiteReportStore {
         guard report.runID == ScanRun.ID(runUUID),
             report.storageDomainID == StorageDomain.ID(domain)
         else { throw StoreInvariantError.corruptStoredValue("report payload identity") }
+        if report.pathRanking == nil, try hasDetailState {
+            let state = try detailState(run: runString, domain: domain)
+            if try state.step() {
+                guard let data = state.columnData(0),
+                    state.columnData(2) == PublishedSummary.digest(payload: payload, supplement: data),
+                    let ranking = try? decoder.decode(ReportPathRanking.self, from: data),
+                    PublishedSummary.valid(ranking, for: report)
+                else {
+                    // Keep unrelated history and the original summary available.
+                    // Verification reports the damaged supplement. An expired
+                    // pager cannot fall back to a partial reconstruction.
+                    return report
+                }
+                return try report.replacingPathRanking(ranking)
+            }
+        }
         return report
+    }
+
+    private var hasDetailState: Bool {
+        get throws { (try database.scalarInt64("PRAGMA user_version") ?? 0) >= 10 }
+    }
+
+    private func detailState(run: String, domain: String) throws -> SQLiteStatement {
+        let state = try database.prepare(
+            "SELECT ranking_json,expired_after_days,summary_digest FROM report_detail_state WHERE run_id=? AND storage_domain_id=?"
+        )
+        try state.bind(run, at: 1)
+        try state.bind(domain, at: 2)
+        return state
     }
 
     private func reportPayloadViolationCount() throws -> Int {
         let statement = try database.prepare(
             """
-            SELECT run_id, storage_domain_id, generated_at,
-                   event_attributed_delta, reconciliation_correction,
-                   reconciled_indexed_delta, dailydisk_overhead_delta,
-                   physical_used_delta, physical_unattributed_delta, payload_json, snapshot_compared_delta
-            FROM daily_reports
-            """
-        )
+            SELECT \(PublishedSummary.columns),s.run_id,s.ranking_json,s.summary_digest FROM daily_reports d
+            LEFT JOIN report_detail_state s USING(run_id,storage_domain_id)
+            """)
         var violations = 0
         while try statement.step() {
-            guard let runString = statement.columnText(0),
-                let runUUID = UUID(uuidString: runString),
-                let domain = statement.columnText(1),
-                let payload = statement.columnData(9),
-                let report = try? decoder.decode(DailyReport.self, from: payload)
-            else {
+            guard let report = PublishedSummary.verified(statement, decoder: decoder) else {
                 violations += 1
                 continue
             }
-            let accounting = report.accounting
-            let physicalUsedDelta = optionalInt64(statement, column: 7)
-            let physicalUnattributedDelta = optionalInt64(statement, column: 8)
-            let matches =
-                report.runID == ScanRun.ID(runUUID)
-                && report.storageDomainID == StorageDomain.ID(domain)
-                && report.generatedAt.timeIntervalSince1970 == statement.columnDouble(2)
-                && accounting.snapshotComparedDelta == statement.columnInt64(10)
-                && accounting.eventAttributedDelta == statement.columnInt64(3)
-                && accounting.reconciliationCorrection == statement.columnInt64(4)
-                && accounting.reconciledIndexedDelta == statement.columnInt64(5)
-                && accounting.dailyDiskOverheadDelta == statement.columnInt64(6)
-                && physicalUsedDelta == accounting.physicalUsedDelta
-                && physicalUnattributedDelta == accounting.physicalUnattributedDelta
-            if !matches { violations += 1 }
+            if !statement.columnIsNull(11) {
+                guard let payload = statement.columnData(9),
+                    statement.columnData(13)
+                        == PublishedSummary.digest(payload: payload, supplement: statement.columnData(12))
+                else {
+                    violations += 1
+                    continue
+                }
+            }
+            if let native = report.pathRanking {
+                if !statement.columnIsNull(12) || !PublishedSummary.valid(native, for: report) { violations += 1 }
+            } else if !statement.columnIsNull(11) {
+                guard let data = statement.columnData(12),
+                    let ranking = try? decoder.decode(ReportPathRanking.self, from: data),
+                    PublishedSummary.valid(ranking, for: report)
+                else {
+                    violations += 1
+                    continue
+                }
+            }
         }
         return violations
-    }
-
-    private func optionalInt64(_ statement: SQLiteStatement, column: Int32) -> Int64? {
-        statement.columnIsNull(column) ? nil : statement.columnInt64(column)
     }
 
     private func rowCount(sql: String) throws -> Int {

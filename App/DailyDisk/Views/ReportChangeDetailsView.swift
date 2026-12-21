@@ -15,7 +15,7 @@ struct ReportChangeDetailsView: View {
     @State private var retry = 0
 
     private var queryID: String {
-        "\(report.runID)-\(report.storageDomainID.rawValue)-\(filter.rawValue)-\(cursors.last ?? 0)-\(retry)"
+        "\(report.runID)-\(report.storageDomainID.rawValue)-\(filter.rawValue)-\(cursors.last ?? 0)-\(retry)-\(controller.inspectionRevision)"
     }
 
     var body: some View {
@@ -27,6 +27,7 @@ struct ReportChangeDetailsView: View {
                 Text("仅逻辑大小变化").tag(ReportChangeFilter.logicalOnly)
             }
             .pickerStyle(.segmented)
+            .disabled(page?.expiredAfterDays != nil)
             .onChange(of: filter) { _, _ in
                 cursors = [0]
                 page = nil
@@ -38,6 +39,9 @@ struct ReportChangeDetailsView: View {
             } else if failed {
                 Text("读取失败，历史数据未被修改。请稍后重试。")
                 Button("重试") { retry += 1 }
+            } else if let days = page?.expiredAfterDays {
+                Label("这份报告的逐条明细已按当时的 \(days) 天保留期限自动清理。摘要、路径排名和 JSON 导出仍可使用。", systemImage: "clock.arrow.circlepath")
+                    .foregroundStyle(.secondary)
             } else if let page {
                 if page.entries.isEmpty { Text("没有符合条件的变化记录。").foregroundStyle(.secondary) }
                 LazyVStack(alignment: .leading, spacing: 10) {

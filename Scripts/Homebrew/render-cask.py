@@ -55,7 +55,8 @@ cask "dailydisk" do
 
   caveats <<~EOS
     Before replacing or removing an existing app, pause for manual replacement
-    in DailyDisk Settings > General > Advanced, then quit DailyDisk.
+    in DailyDisk Settings > Diagnostics > Advanced, then quit DailyDisk.
+    In 0.2.12 and earlier, use Settings > General > Advanced.
     After replacement, open DailyDisk and choose Resume to restore daily checks.
     First installation needs no preparation. Uninstall keeps your local history.
     Use --appdir="$HOME/Applications" if /Applications is not writable.

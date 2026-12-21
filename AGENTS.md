@@ -249,8 +249,8 @@ Then:
 2. Open System Settings → Privacy & Security → Full Disk Access.
 3. Add the actual installed bundle, normally `/Applications/DailyDisk.app`.
 4. Quit and reopen DailyDisk after granting access.
-5. Open **设置** and request notification permission.
-6. Select **安装每日任务**.
+5. Open **设置 → 通知** and request notification permission.
+6. Select **设置 → 通用 → 安装每日任务**.
 7. If status is “等待系统批准”, enable DailyDisk in Login Items & Extensions.
 
 An ad-hoc build is appropriate for a one-time trial only. Rebuilding may require granting permissions again.
@@ -388,8 +388,8 @@ Operational logs and notifications do not expose full paths. Scheduled JSON/Mark
 
 ## 14. Uninstall and reset
 
-1. In DailyDisk → **设置**, select **移除每日任务** (including pending-approval registrations).
-2. If history should also be removed, use **设置 → 重置历史与基线** while the app is still installed; this performs lease-protected fixed-root cleanup.
+1. In DailyDisk → **设置 → 通用**, select **移除每日任务** (including pending-approval registrations).
+2. If history should also be removed, use **设置 → 诊断 → 重置历史与基线** while the app is still installed; this performs lease-protected fixed-root cleanup.
 3. Quit the app.
 4. Remove the installed app (normally `/Applications/DailyDisk.app`; older/user installs may be in `~/Applications`).
 5. Remove stale DailyDisk entries from Full Disk Access and Notifications in System Settings.
@@ -415,7 +415,7 @@ FDA does not override POSIX/SIP restrictions. Review the report's unreadable cou
 
 ### The LaunchAgent is waiting for approval
 
-Open DailyDisk → **设置 → 打开登录项设置**, approve DailyDisk, then return to the app and refresh.
+Open DailyDisk → **设置 → 通用 → 打开登录项设置**, approve DailyDisk, then return to the app and refresh.
 
 ### Permissions disappear after rebuilding
 
@@ -445,7 +445,7 @@ Before declaring work complete, run the commands in section 7 and update this fi
 
 ## 17. Simple UI and observable execution
 
-The main window uses a sidebar with **概览 / 历史**, a daily-check status card, and a **设置** button that opens the settings sheet (**通用 / 磁盘权限 / 诊断**). The visual style is "Graphite": neutral system surfaces with one indigo accent (`App/DailyDisk/Views/Theme.swift`), supporting light and dark appearance. The app icon (`Config/AppIcon.png`) is unchanged. Overview has one primary setup-aware action, placed in the window toolbar: permission guidance, enable daily checks, approval guidance, first check, check now, or explicit retry. Below the headline and composition card, the overview shows a bar chart of the last (up to 14) non-baseline physical deltas for the same storage domain, with the latest run highlighted and the cumulative sum; it is derived in the GUI from already loaded reports and is hidden with fewer than two such reports. History is a report list beside the selected report; path disclosure and JSON export are toolbar actions. Show feedback above results, never below a topology list. Full reconciliation and reset belong in advanced settings.
+The main window uses a sidebar with **概览 / 历史**, a daily-check status card, and a **设置** button that opens the settings sheet (**通用 / 通知 / 数据与存储 / 磁盘权限 / 诊断**). The visual style is "Graphite": neutral system surfaces with one indigo accent (`App/DailyDisk/Views/Theme.swift`), supporting light and dark appearance. The app icon (`Config/AppIcon.png`) is unchanged. Overview has one primary setup-aware action, placed in the window toolbar: permission guidance, enable daily checks, approval guidance, first check, check now, or explicit retry. Below the headline and composition card, the overview shows a bar chart of the last (up to 14) non-baseline physical deltas for the same storage domain, with the latest run highlighted and the cumulative sum; it is derived in the GUI from already loaded reports and is hidden with fewer than two such reports. History is a report list beside the selected report; path disclosure and JSON export are toolbar actions. Show feedback above results, never below a topology list. Full reconciliation is under **诊断 → 高级操作**. History reset has its own confirmation under **诊断**.
 
 Both manual and scheduled work publish real progress and share cooperative cancellation. Show phase, counters, elapsed time, and last-update age; never invent a percent complete. Detect a stopped helper with stale progress and no writer after an observation grace period, without a persistent kickstart retry loop. Keep detailed paths hidden until session disclosure. The legacy GUI `--scheduled` writer is removed.
 
@@ -456,6 +456,12 @@ Control JSON uses whole-second ISO8601 timestamps; comparisons against in-memory
 A composite path/object lookup index and a generation-delete trigger remove canonical rows and paths in sets before removing objects. SQLite can otherwise prefer a generation-only lookup even when a more selective index exists; deleting a large failed/staging generation then repeatedly scans its entire path set. The trigger keeps foreign keys and transaction rollback intact, including protection of the active checkpoint. Regression coverage tests migration and cancels a 10,000-record staging generation while preserving the active baseline.
 
 Overview refresh uses lightweight WAL-aware read-only queries. Complete database verification and table-size diagnostics run only via **设置 → 诊断 → 验证数据库** (or the strict CLI); opening the app must not trigger a full integrity scan or prevent recovery of a nonempty WAL. An unverified overview is never labeled healthy.
+
+Copying sanitized diagnostics reuses the displayed snapshot or a lightweight read. Only explicit verification supplies integrity, report payload and table counts. A persisted writer-busy result must stop blocking manual scans and updates once the actual writer releases its lease. Accept a new terminal request even if a whole scheduled run happened between two GUI polls. Refresh the expiry marker, open ledger and storage usage when inspection results change.
+
+On explicit verification before the first upgraded helper run, show **数据库待升级** for an older supported schema with matching migration metadata and successful SQLite integrity and foreign-key checks. Keep mismatched migration names visible as errors. Only the helper migrates. A failed payload verification must remain visible even when a recent report is undecodable.
+
+Before removing the scheduled task or resetting history, recheck launchd and exclude pending requests, active requests, updates and live helpers under the Control lock and exclusive helper work lease. Stop requests require a specific cancellable request. For a confirmed reset, acquire the stable exclusive database lease before changing registration. Keep the final idle check, Control cleanup and root replacement together even when the task was already unregistered. Reset must work with undecodable reports. A successful reset clears the GUI's selection, disclosure and cached space usage.
 
 Failed full scans publish `cleaningUpFailedRun` before deleting staging data. The UI must show safe cleanup, not stale file traversal or report publication, while that transaction completes.
 
@@ -493,6 +499,10 @@ Do not instantiate the system notification center from the bare `DailyDiskAgent`
 
 ### Growth chart interpretation
 
+Opening a notification revokes disclosure before lookup. Only a successful lookup navigates to history. A selection beyond the loaded page appears separately above recent reports until pagination reaches it. Never use that extra row as the paging cursor or as an adjacent trend point. Reveal the row immediately in an inactive window, where AppKit can suspend animations. Check the actual macOS list selection and scrolling with `DAILYDISK_RUN_GUI_TESTS=1 swift test --filter historyListVisibility` in a graphical session.
+
+**查看完整报告** and the trend chart select a specific run and storage domain before entering history. The sidebar retains the previous selection. Keep the first and last date ticks visible in narrow windows and preserve every hit region. Group multiple reports on the same local day without merging their identity. The report header reads only the expiry marker before the user opens the paginated ledger. Never infer expiry from the current preference or report age.
+
 Double-clicking a trend column (including its date label and plot whitespace) opens the exact report by run/domain identity in history, not merely a matching date. History reveals the selected row with a short scroll animation and a brief entrance transition; Reduce Motion disables these animations. Single clicks retain their existing behavior, and entering history hides paths. Each chart report also exposes an accessible open action.
 
 Disclosed path summaries use PathDisclosureView: non-selectable two-line buttons open a bounded native popover with selectable full text and a copy action. Preserve Graphite styling, brief Reduce Motion-aware animation, and scroll long content within the popover. Revoke popovers when paths are hidden or reports change; do not expose paths through hidden-state accessibility or tooltips.
@@ -501,7 +511,7 @@ The overview trend supports pointer inspection by scan column: highlight the sel
 
 Overview and report details list up to five direct growth entries and five direct release entries. Direct net path deltas and synthetic ancestor rollups have separate top-ten rankings: ancestors must never consume direct-path slots. Direct paths include directory metadata and may legitimately overlap. Rows are scaled only to the largest displayed entry; neither the top five nor the top ten is the complete change list. Report details show net growth/release path counts, separate overlapping directory-descendant summaries, and an on-demand, 100-record seek-paginated ledger view with growth/release/logical-only filters. Pages contain ordinary non-baseline records, may include repeated paths, and are not an I/O audit log. Reset paging state across report changes and keep every path hidden until session disclosure, including move endpoints and accessibility text.
 
-New report JSON has optional `pathRanking`; absent means legacy mixed ranking. The GUI rebuilds legacy rankings from the published ledger on first access and caches at most 32 reports in memory. It does not rewrite historical report files or accounting, rescan the disk, or migrate the database. GUI JSON exports include the corrected bounded summary, not the entire ledger. Paginated reads seek through `(run_id, sequence)` with short-lived WAL-aware connections; no persistent detail table or offset scan. Preserve directory-growth notification thresholds using the separate rollups.
+New report JSON has optional `pathRanking`; absent means legacy mixed ranking. Read the durable schema 10 ranking supplement first. Until the helper has prepared it, the GUI can rebuild from a complete published ledger and cache at most 32 legacy reports in memory. Never derive an empty or partial ranking from expired details. GUI reads never migrate the database or rewrite historical reports. GUI JSON exports include the corrected bounded summary, not the entire ledger. Paginated reads seek through `(run_id, sequence)` with short-lived WAL-aware connections; no persistent detail table or offset scan. Preserve directory-growth notification thresholds using the separate rollups.
 
 Unattributed APFS space never becomes a source row. The space composition card shows `physical delta = net file delta + unattributed delta + DailyDisk overhead`; its proportional bar appears only when all non-zero parts share one sign. Fixed system-directory descriptions appear only after session path disclosure.
 
@@ -517,7 +527,7 @@ The cancellable `preservingOpaqueInventory` phase separates history preservation
 
 ### Space maintenance
 
-Retirement timestamps and a maintenance record track cleanup eligibility. Retirements are stamped at activation; idle cleanup waits for replacement report publication and absence of running/staging/overlay or pending-report recovery work. Keep the latest retired generation for 24 hours; older ones may be pruned after replacement publication. Preserve active/checkpoint references, historical reports, ledger and samples. Cleanup runs before new work and after report publication, outside activation; expiry does not wake a resident process.
+Retirement timestamps and a maintenance record track cleanup eligibility. Retirements are stamped at activation; idle cleanup waits for replacement report publication and absence of running/staging/overlay or pending-report recovery work. Keep the latest retired generation for 24 hours; older ones may be pruned after replacement publication. Generation cleanup preserves active/checkpoint references, historical reports, ledger and samples. Cleanup runs before new work and after report publication, outside activation; expiry does not wake a resident process.
 
 The `reclaimSpace` Control action runs only in DailyDiskAgent. Routine automatic evaluation uses >1 GB freelist, >25% free pages, and seven days since the last attempt. Manual requests bypass thresholds only. Native VACUUM preflights two database sizes plus 1 GB reserve, uses the existing writer/stable leases, and never swaps database files. Persist a maintenance marker, bracket compaction with integrity/FK/basis checks, and verify interrupted maintenance before further work. A resumed manual request requires explicit retry after verification. Do not alter past overhead/physical sample boundaries.
 
@@ -527,9 +537,15 @@ Cleanup, compression and verification use non-cancellable Control boundaries and
 
 Use the current mount device for native operations. For unchanged internal Data volume UUID and topology, resolve the committed root's inventory device with an indexed lookup, even after a no-op registration. Normalize validated observations before full comparison, staging, incremental updates, subtree reconciliation and surviving hard-link refresh. Never weaken mount, journal, inode or topology checks.
 
-Migration 009 queues pre-upgrade successful full runs. Automatic helper maintenance precedes the daily due gate. The sole historical ledger cleanup exception is an exact, zero-net pair of ordinary snapshot additions and removals from a published run with a verified root device change. Require the same volume, raw path, inode and both sizes. Never erase pending report inputs, recovery corrections, unrelated details, reports, samples or checkpoints. Commit deletes and both sequence cursors together. Keep the one-time compaction request through low space or interruption until verified success. See Docs/Database.md for scope and retry rules.
+Migration 009 queues pre-upgrade successful full runs. Automatic helper maintenance precedes the daily due gate. The remount repair may remove only an exact, zero-net pair of ordinary snapshot additions and removals from a published run with a verified root device change. Require the same volume, raw path, inode and both sizes. Never erase pending report inputs, recovery corrections, unrelated details, reports, samples or checkpoints. Commit deletes and both sequence cursors together. Keep the one-time compaction request through low space or interruption until verified success. See Docs/Database.md for scope and retry rules.
 
 New object transitions use versioned compact JSON arrays in `change_ledger.payload_json`. Both readers must also support full legacy change objects. Preserve report JSON, raw byte paths, unsigned identity values and signed delta validation. Package the new SQL resource with the GUI, helper and CLI.
+
+### Schema 10 and report detail retention
+
+Migration 010 adds only per-report metadata. The helper preserves the published payload and creates missing direct/ancestor rankings from trusted ledger data after remount repair. Validate report identity, dates, signed accounting, summary digest, domain and publication before expiry. Respect pending publication and inventory recovery pins. Only the helper may delete expired change rows, in batches of at most 2,048. Commit the original lifetime with the first deletion and hide all partial pages from that commit onward. A later invocation must finish an already started report even if the user has since chosen permanent retention. Do not alter historical accounting, samples, checkpoint, notices, or the active inventory.
+
+In **设置 → 数据与存储**, offer 7, 14, 30, 90, 180 days and permanent retention. Only a new database defaults to 30 days. Missing preferences with existing runs and invalid preferences authorize no new expiry. Store preferences in private, versioned Control/detail-retention.json. Confirm shorter lifetimes and reject changes during pending/active requests. Keep the newest report per domain, permit access beyond the first 30 reports, and distinguish expired pages from empty filters. SQLite free pages remain reusable until normal compaction. See Docs/Database.md and Docs/Testing.md for the full contract and stress tests.
 
 ### Compact inventory
 
@@ -557,13 +573,13 @@ Keep current architecture, operational instructions and reproducible synthetic t
 
 Inventory deletion detection uses an in-memory opaque path index: exact raw-byte roots plus merged descendant intervals, queried by binary search. Preserve slash boundaries and non-UTF-8 bytes; a neighboring name may sort between a root and its descendants, so a predecessor search over root names alone is incorrect. This index changes no persistence or opaque-preservation semantics.
 
-For configured release builds, use Check for Updates; scan blocking and prior task preference restoration are automatic. For manual/source replacement, finish scans, select Settings → General → Advanced → 暂停运行以手动替换应用, quit the GUI and close CLI inspections. Rebuild with the original signing identity, then reopen and select 恢复运行. The installer validates signatures, refuses active/registered workers and restores the previous app on replacement failure. See Docs/Installation.md for interruption recovery and database rollback limits.
+For configured release builds, use Check for Updates; scan blocking and prior task preference restoration are automatic. For manual/source replacement, finish scans, select Settings → Diagnostics → Advanced → 暂停运行以手动替换应用, quit the GUI and close CLI inspections. Rebuild with the original signing identity, then reopen and select 恢复运行. The installer validates signatures, refuses active/registered workers and restores the previous app on replacement failure. See Docs/Installation.md for interruption recovery and database rollback limits.
 
 ### Version metadata and update preparation
 
 Product.json in DailyDiskCore/Resources is the shared version, source build number and minimum OS source. Packaging replaces Info.plist placeholders; embedded CLI build-number reads the enclosing app's build number. RELEASE_BUILD=1 requires explicit BUILD_NUMBER greater than explicit PREVIOUS_BUILD_NUMBER (0 for first release); this local validation does not yet verify remote release history or perform notarization.
 
-Software Update offers Check for Updates and shows recovery/Resume when paused. Manual preparation (暂停运行以手动替换应用) lives under General → Advanced; it is not a necessary step for Sparkle updates. Preparation refuses active helpers/writers or queued/active requests, durably saves the original enabled state, blocks new requests and unregisters the task. Helpers hold a shared update-work lease for their entire invocation; marker publication requires exclusive admission under the Control lock. Update state is fixed-schema, private and atomic. Never expire it on a timer. Restart presents explicit recovery; only restore a task that was previously enabled, and surface required system approval. Restoration and preparation share the source installer's private Control/.installation.lock flock; the source installer also holds the helper's .update-work.lock exclusively. Never unlink these files while held. A legacy application-directory lock still requires inspection, not automatic removal. Upgrade GUI/helper together; older binaries do not enforce this gate.
+Software Update offers Check for Updates and shows recovery/Resume when paused. Manual preparation (暂停运行以手动替换应用) lives under Diagnostics → Advanced; it is not a necessary step for Sparkle updates. Preparation refuses active helpers/writers or queued/active requests, durably saves the original enabled state, blocks new requests and unregisters the task. Helpers hold a shared update-work lease for their entire invocation; marker publication requires exclusive admission under the Control lock. Update state is fixed-schema, private and atomic. Never expire it on a timer. Restart presents explicit recovery; only restore a task that was previously enabled, and surface required system approval. Restoration and preparation share the source installer's private Control/.installation.lock flock; the source installer also holds the helper's .update-work.lock exclusively. Never unlink these files while held. A legacy application-directory lock still requires inspection, not automatic removal. Upgrade GUI/helper together; older binaries do not enforce this gate.
 
 
 ### Sparkle integration

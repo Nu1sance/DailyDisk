@@ -18,6 +18,7 @@ enum RuntimeDatabaseHealth: Equatable, Sendable {
     case notChecked
     case notInitialized
     case waitingForWriter
+    case migrationPending(current: Int, expected: Int)
     case verified(DatabaseVerification)
 }
 
@@ -26,6 +27,7 @@ struct RuntimeInspectionSnapshot: Equatable, Sendable {
     let writerState: DatabaseWriterState?
     let volumes: [RuntimeVolumeStatus]
     let reports: [DailyReport]
+    let hasOlderReports: Bool
     let recentRuns: [ScanRun]
     let diagnostics: DatabaseDiagnostics?
     let recentErrorKinds: [String: Int]
@@ -74,12 +76,17 @@ struct RuntimeInspectionService: Sendable {
                 strictReadOnly: true
             )
             let verification = try await store.verify()
+            let health: RuntimeDatabaseHealth =
+                verification.isAwaitingMigration
+                ? .migrationPending(current: verification.schemaVersion, expected: verification.expectedSchemaVersion)
+                : .verified(verification)
             return try await loadContents(
                 store: store,
-                health: .verified(verification),
+                health: health,
                 writerState: try await store.writerState(),
                 historyLimit: historyLimit,
-                discloseMountPaths: discloseMountPaths
+                discloseMountPaths: discloseMountPaths,
+                includeReports: verification.isHealthy
             )
         } catch {
             guard SQLiteReportStore.writerIsActive(databaseURL: databaseURL) else {
@@ -126,6 +133,11 @@ struct RuntimeInspectionService: Sendable {
         return try await corrected(store.report(runID: runID), store: store)
     }
 
+    func expiredDetailDays(for report: DailyReport) async throws -> Int? {
+        let store = try SQLiteReportStore(databaseURL: databaseURL)
+        return try await store.expiredDetailDays(runID: report.runID, storageDomainID: report.storageDomainID)
+    }
+
     func changePage(
         report: DailyReport, afterSequence: Int64, filter: ReportChangeFilter
     ) async throws -> ReportChangePage {
@@ -156,8 +168,7 @@ struct RuntimeInspectionService: Sendable {
         return try encoder.encode(report)
     }
 
-    func sanitizedDiagnostics() async throws -> String {
-        let snapshot = try await loadSnapshot(historyLimit: 10)
+    func sanitizedDiagnostics(from snapshot: RuntimeInspectionSnapshot) -> String {
         var lines: [String] = ["DailyDisk \(DailyDiskProduct.version)"]
         switch snapshot.health {
         case .notChecked:
@@ -166,9 +177,13 @@ struct RuntimeInspectionService: Sendable {
             lines.append("database: not initialized")
         case .waitingForWriter:
             lines.append("database: waiting for active writer")
+        case .migrationPending(let current, let expected):
+            lines.append("database: migration pending")
+            lines.append("schema: \(current)/\(expected)")
         case .verified(let verification):
             lines.append("database healthy: \(verification.isHealthy)")
             lines.append("schema: \(verification.schemaVersion)/\(verification.expectedSchemaVersion)")
+            lines.append("report payload violations: \(verification.reportPayloadViolationCount)")
         }
         if let diagnostics = snapshot.diagnostics {
             lines.append("database bytes: \(diagnostics.databaseBytes)")
@@ -190,7 +205,8 @@ struct RuntimeInspectionService: Sendable {
         writerState: DatabaseWriterState,
         historyLimit: Int,
         discloseMountPaths: Bool,
-        detailed: Bool = true
+        detailed: Bool = true,
+        includeReports: Bool = true
     ) async throws -> RuntimeInspectionSnapshot {
         let volumes = try await store.volumeStatuses().map { value in
             RuntimeVolumeStatus(
@@ -205,11 +221,17 @@ struct RuntimeInspectionService: Sendable {
                 indexedObjectCount: value.indexedObjectCount
             )
         }
-        var reports = try await store.recentReports(limit: historyLimit)
+        let limit = max(0, min(historyLimit, Int.max - 1))
+        // After a failed check even decoding the lookahead row can throw and
+        // hide the verification result. The controller retains its last view.
+        var reports = includeReports ? try await store.recentReports(limit: limit + 1) : []
+        let hasOlderReports = reports.count > limit
+        if hasOlderReports { reports.removeLast() }
         // Correct only the latest report here. Older reports are rebuilt on
         // selection, never by every overview refresh across the entire history.
         if let first = reports.first, let updated = try await corrected(first, store: store) { reports[0] = updated }
-        let runs = try await store.recentRuns(limit: historyLimit)
+        // History pagination must not grow the overview error/diagnostic workload.
+        let runs = try await store.recentRuns(limit: min(limit, 30))
         let diagnostics = detailed ? try await store.diagnostics() : nil
         var errorKinds: [String: Int] = [:]
         for run in runs {
@@ -222,6 +244,7 @@ struct RuntimeInspectionService: Sendable {
             writerState: writerState,
             volumes: volumes,
             reports: reports,
+            hasOlderReports: hasOlderReports,
             recentRuns: runs,
             diagnostics: diagnostics,
             recentErrorKinds: errorKinds
@@ -237,6 +260,7 @@ struct RuntimeInspectionService: Sendable {
             writerState: writerState,
             volumes: [],
             reports: [],
+            hasOlderReports: false,
             recentRuns: [],
             diagnostics: nil,
             recentErrorKinds: [:]

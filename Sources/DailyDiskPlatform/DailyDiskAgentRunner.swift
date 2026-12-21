@@ -256,7 +256,8 @@ public struct DailyDiskAgentRunner: Sendable {
                     try await store.pruneRetiredGenerations()
                 },
                 spaceMaintenance: { tracker in
-                    try await store.maintainSpace(observer: tracker)
+                    let retention = await controlStore.retentionForMaintenance(store: store)
+                    try await store.maintainSpace(detailRetention: retention, observer: tracker)
                 }
             )
             let summary = await coordinator.run(

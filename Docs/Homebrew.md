@@ -12,7 +12,7 @@ brew install --cask nu1sance/tap/dailydisk
 
 Target: Apple Silicon, macOS 15+, `/Applications`. A user without destination write access may use `--appdir="$HOME/Applications"`; never sudo the installer. Keep one production app across these locations.
 
-Before replacing/removing an existing app, wait for scans, select **Settings → General → Advanced → 暂停运行以手动替换应用**, then quit the GUI/CLI. After replacement, reopen and choose **恢复运行** to restore the prior daily-task preference. First installation needs no preparation. Uninstall retains data/reports; there is no zap stanza.
+Before replacing or removing an existing app, wait for scans and select **设置 → 诊断 → 高级操作 → 暂停运行以手动替换应用**. In 0.2.12 and earlier, use **设置 → 通用 → 高级操作**. Quit the GUI and close the CLI. After replacement, reopen and choose **恢复运行** to restore the prior daily-task preference. First installation needs no preparation. Uninstall retains data and reports.
 
 Standard `brew update`, `brew upgrade --cask nu1sance/tap/dailydisk`, `brew reinstall --cask nu1sance/tap/dailydisk` and `brew uninstall --cask nu1sance/tap/dailydisk` remain the user commands. `update` refreshes metadata; `upgrade` installs eligible updates. Sparkle remains available. Brew decides from its receipt whether to download; the native installer preserves an equal/newer signed actual build, preventing downgrade when Sparkle is ahead. Redundant downloads are possible. Equal-build reinstall is a no-op; invalid signatures are rejected rather than silently overwritten.
 

@@ -12,6 +12,7 @@ struct TrendChartView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredIndex: Int?
     @State private var hoverLocation = CGPoint.zero
+    @State private var plotWidth: CGFloat = 0
 
     var body: some View {
         Chart(Array(reports.enumerated()), id: \.offset) { index, report in
@@ -52,15 +53,9 @@ struct TrendChartView: View {
                             .onContinuousHover { phase in
                                 switch phase {
                                 case .active(let location):
-                                    guard plot.contains(location),
-                                        let value = proxy.value(atX: location.x - plot.minX, as: Double.self)
-                                    else {
-                                        hoveredIndex = nil
-                                        return
-                                    }
                                     hoverLocation = location
-                                    let index = Int(value.rounded())
-                                    hoveredIndex = reports.indices.contains(index) ? index : nil
+                                    hoveredIndex = Self.reportIndex(
+                                        at: location, plot: plot, chartHeight: plot.maxY, count: reports.count)
                                 case .ended:
                                     hoveredIndex = nil
                                 }
@@ -78,6 +73,7 @@ struct TrendChartView: View {
                                 .transition(.opacity)
                         }
                     }
+                    .onChange(of: plot.width, initial: true) { _, width in plotWidth = width }
                 }
             }
         }
@@ -100,10 +96,14 @@ struct TrendChartView: View {
         .onDisappear { hoveredIndex = nil }
         .chartXScale(domain: -0.5...(Double(max(reports.count, 1)) - 0.5))
         .chartXAxis {
-            AxisMarks(values: Array(reports.indices)) { value in
-                AxisValueLabel(centered: false) {
+            AxisMarks(values: Self.dateIndices(count: reports.count, width: plotWidth)) { value in
+                AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
                     if let index = value.as(Int.self), reports.indices.contains(index) {
-                        Text(reports[index].generatedAt, format: .dateTime.month(.defaultDigits).day())
+                        Text(
+                            reports[index].generatedAt,
+                            format: .dateTime.month(.defaultDigits).day().locale(Locale(identifier: "zh_CN"))
+                        )
+                        .font(.caption.monospacedDigit()).fixedSize()
                     }
                 }
             }
@@ -112,15 +112,31 @@ struct TrendChartView: View {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
                 AxisGridLine().foregroundStyle(Theme.hairline)
                 AxisValueLabel {
-                    if let bytes = value.as(Double.self) {
-                        Text(
-                            bytes == 0
-                                ? "0" : ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-                        )
+                    if let bytes = value.as(Double.self), let label = Self.axisLabel(bytes) {
+                        Text(label)
                     }
                 }
             }
         }
+    }
+
+    // Charts can extend the axis beyond the data. A rounded Double at the
+    // upper Int64 boundary is already outside the representable range.
+    static func axisLabel(_ bytes: Double) -> String? {
+        guard let value = Int64(exactly: bytes.rounded(.towardZero)) else { return nil }
+        return value == 0 ? "0" : storageBytes(value)
+    }
+
+    static func cumulativeDelta(_ values: [Int64]) -> Int64? {
+        Int64(exactly: values.reduce(Int128(0)) { $0 + Int128($1) })
+    }
+
+    // Thin labels only. Keep the underlying scan columns and both endpoint dates.
+    static func dateIndices(count: Int, width: CGFloat) -> [Int] {
+        guard count > 1 else { return count == 1 ? [0] : [] }
+        let step = max(1, Int(ceil(46 * CGFloat(count) / max(1, width))))
+        let intervals = max(1, (count - 1) / step)
+        return (0...intervals).map { Int((Double($0 * (count - 1)) / Double(intervals)).rounded()) }
     }
 
     // Include the date labels below the plot, but exclude the value axis and outside margins.
@@ -129,7 +145,8 @@ struct TrendChartView: View {
             point.x >= plot.minX, point.x < plot.maxX,
             point.y >= plot.minY, point.y <= chartHeight
         else { return nil }
-        let index = Int((point.x - plot.minX) / plot.width * CGFloat(count))
+        guard let index = Int(exactly: ((point.x - plot.minX) / plot.width * CGFloat(count)).rounded(.down))
+        else { return nil }
         return (0..<count).contains(index) ? index : nil
     }
 

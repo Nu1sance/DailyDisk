@@ -40,11 +40,21 @@ Migration 009 creates a small repair queue for existing successful full runs and
 
 At the next idle helper invocation, pending report recovery takes priority. For a published full run, the repair requires an internal Data volume identified by its filesystem UUID in the report domain. Exactly one ordinary snapshot addition and one removal of the root must show the same inode on different devices. The repair then merges the two original device streams in signed SQLite inode order using the existing run/sequence index. Each deletion requires matching raw path, inode, logical and allocated size, verified kind and source, and agreement between the original validated JSON record and the row. Other devices, changed sizes, renames, ambiguous roots, malformed rows, transfers, increments and reconciliation entries are retained. A changed root size does not invalidate device evidence, but keeps that root pair.
 
-Each transaction advances through up to 2,048 comparisons and saves both cursors, volume and device pair with any balanced deletions. A restarted writer can continue after the root pair has gone. Sequence gaps are valid. Historical report payloads, rankings, samples, active inventory and checkpoints remain unchanged. No age-based deletion of genuine changes is performed.
+Each transaction advances through up to 2,048 comparisons and saves both cursors, volume and device pair with any balanced deletions. A restarted writer can continue after the root pair has gone. Sequence gaps are valid. Historical report payloads, rankings, samples, active inventory and checkpoints remain unchanged. This repair is separate from the schema 10 age policy.
 
 Before starting upgrade cleanup and between batches the writer checks for 1 GB of working space. Deleted pages become reusable immediately. If any pairs were removed, verified native compaction runs once without the usual free-page thresholds or the cooldown for a previous successful maintenance. The normal free-space preflight still applies. Low space leaves work pending until a later natural helper invocation. Interrupted compaction is verified and respects the seven-day cooldown. Verified completion clears the pending flag atomically with the maintenance result.
 
 New object transitions store a JSON array in `change_ledger.payload_json` containing format version 1, unsigned device and inode, then logical and allocated sizes for each present path in before/after order. The existing columns supply run, volume, paths, kind, source and classification. Both recovery and report paging reconstruct a validated change and compare signed deltas. They also accept the original full JSON objects used by existing rows, transfers and path-only effects. External reports retain their original encoding.
+
+## Schema 10 and report detail expiry
+
+Migration 010 adds one small table, `report_detail_state`, keyed by the published run and storage domain. The migration neither reads the full ledger nor rewrites old reports. Install a matching helper, app and CLI. Older writers, including 0.2.12 build 27, cannot write a schema 10 database.
+
+During idle maintenance the helper completes any device repair first. It checks the immutable report identity, generated time and signed accounting against indexed columns. For reports with a native ranking it records a verification marker. For older reports it streams the run once in sequence order through the same ranking builder used for new reports. It validates both ledger encodings, raw path bytes, volume membership, transfers and ordinary sums by source. Memory scales with paths, ancestors and transfers in one legacy report. It stores only the missing bounded ranking, plus a SHA-256 digest over the original payload and any supplement. The digest detects inconsistent data, including a supplement copied between runs. Verification checks these markers and compaction covers them in its before/after digest.
+
+A finite lifetime concerns the run's change rows. The helper leaves the original report, storage and overhead samples, scan diagnostics, active inventory, recovery data and checkpoints in place. It requires a successful published run with a sample, a single unambiguous domain, a later successful report in that domain by both generation time and publication time, and no pinned reuse history or pending device repair. Age starts at the latest of generation, publication and run completion. Equality with the cutoff counts as expired. The lifetime uses elapsed 24-hour periods. Future timestamps and reversed ordering defer expiry. Pending publication, active inventory work, low working space or a failed summary check prevent new deletion of affected data.
+
+The helper re-reads the committed summary, verifies its digest and checks volume membership before deleting. It removes at most 2,048 ledger rows per SQLite transaction using the existing run and sequence index. The first nonempty batch commits the lifetime in the same transaction. Readers check the marker and fetch a page in a single short read snapshot. Empty filters and genuinely empty histories have no expiry marker. On interruption, a marked run with residual rows resumes on a later idle invocation. Choosing a longer lifetime or permanent retention protects all unstarted reports but cannot reconstruct an already expired report. Space checks run between batches. No historical ledger re-encoding, automatic full rebuild or additional forced compaction is required.
 
 ## Inventory generations
 
@@ -64,7 +74,7 @@ A failure rolls back every item above. The previous active generation and checkp
 
 Replacing an active generation records its retirement time. After the replacement generation has a persisted report, idle helper maintenance retains at most the newest retired generation for 24 hours. Older retired generations can then be removed; the newest can be removed after expiry. Running scans, overlays, staging inventories, pending reports, checkpoint references, and recovery-history references block unsafe cleanup. Failed or interrupted scans still remove only their own staging state.
 
-Retired cleanup no longer runs inside the activation transaction. It runs before new work and after successful report publication. If the helper does not run, expiry alone does not wake it. In particular, daily scans started less than 24 hours after retirement may still temporarily hold three generations. Historical reports, ledger rows and samples are retained independently.
+Retired cleanup no longer runs inside the activation transaction. It runs before new work and after successful report publication. If the helper does not run, expiry alone does not wake it. In particular, daily scans started less than 24 hours after retirement may still temporarily hold three generations. Ledger expiry runs independently of generation cleanup and preserves all reports and samples.
 
 ## Run-scoped overlays
 
@@ -118,7 +128,7 @@ Reports are committed idempotently after the scan transaction. `ReportCommit` re
 - the current sample was persisted by that run
 - the previous sample is the latest strictly earlier sample for the domain
 
-An existing byte-different but semantically equal JSON encoding is accepted after decoding; a genuinely different report for the same run/domain is rejected.
+An existing byte-different but semantically equal JSON encoding is accepted after decoding. A genuinely different report for the same run/domain is rejected. After expiry, a repeat of the identical publication checks the stored report and sample basis without requiring deleted change rows. New publications always check the complete ledger.
 
 ## Recovery and cancellation
 
@@ -186,12 +196,12 @@ One FULL-durability transaction verifies the previous checkpoint and sealed sema
 
 Every in-place commit, including subsequent incremental commits, saves its prior checkpoint and changed old values so it cannot break an earlier retained baseline. A null old value means that key did not previously exist. Monotonic history versions, not wall-clock order, define the chain. `retainedRecord(before:path:)` resolves an old path/object lazily without copying a historical inventory or pinning WAL readers. This is an internal recovery-read API, not a GUI rollback feature.
 
-Idle maintenance keeps a contiguous history suffix covering the 24-hour window and unpublished reports; even a backwards clock cannot remove a needed intermediate version. Only expired published prefixes are removed, under the non-cancellable cleanup progress boundary. Referenced generations remain pinned until their history expires. Old path bytes are stored directly, so node garbage collection cannot destroy historical path reconstruction. Historical reports, genuine changes and samples stay available. The one-time schema 9 repair is independent of the recovery history window.
+Idle maintenance keeps a contiguous history suffix covering the 24-hour window and unpublished reports; even a backwards clock cannot remove a needed intermediate version. Only expired published prefixes are removed, under the non-cancellable cleanup progress boundary. Referenced generations remain pinned until their history expires. Old path bytes are stored directly, so node garbage collection cannot destroy historical path reconstruction. This recovery cleanup preserves reports, change rows and samples. The one-time schema 9 repair is independent of the recovery history window.
 
 Inventory deletion checks index opaque roots once per comparison. Exact roots and merged raw-byte descendant intervals preserve unreadable coverage, including non-UTF-8 names and adjacent directory names. Per-path range lookup is logarithmic in the number of merged intervals; the index is memory-only and does not require a migration.
 
 ## Report detail reads
 
-Report JSON optionally includes `pathRanking` with separate bounded direct/ancestor rankings and net path counts. Older payloads remain decodable; no schema migration is needed. The GUI reconstructs legacy rankings in memory from published ordinary, non-baseline ledger records. Historical files and stored payloads remain unchanged.
+Report JSON optionally includes `pathRanking` with separate bounded direct/ancestor rankings and net path counts. Read-only clients merge verified schema 10 supplements into legacy reports. Before preparation, the GUI can reconstruct missing rankings from unexpired ordinary, non-baseline change records. Historical files and stored payloads remain unchanged.
 
 Complete detail pages seek by `change_ledger_run_idx (run_id, sequence)`, validate the report/domain association, and fetch at most the page size plus one lookahead record. Fixed filters operate on signed allocation/logical deltas. Connections are short-lived, read-only and WAL-aware; no detail copy, persistent pagination state or OFFSET-based scan is introduced.

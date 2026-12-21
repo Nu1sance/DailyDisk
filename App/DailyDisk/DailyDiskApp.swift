@@ -33,6 +33,7 @@ struct DailyDiskApplication: App {
     @ObservedObject private var notificationNavigation = NotificationNavigation.shared
     @StateObject private var controller: AppController
     @State private var section: MainSection? = .overview
+    @State private var settingsPage: SettingsPage = .general
     @StateObject private var updatePresentation: UpdatePresentation
 
     init() {
@@ -50,13 +51,19 @@ struct DailyDiskApplication: App {
         )
     }
 
+    private func openSettings(_ page: SettingsPage) {
+        guard !updatePresentation.installing else { return }
+        settingsPage = page
+        settingsBinding.wrappedValue = true
+    }
+
     var body: some Scene {
         WindowGroup("DailyDisk", id: "main") {
-            MainWindow(controller: controller, section: $section, showsSettings: settingsBinding)
+            MainWindow(controller: controller, section: $section, openSettings: openSettings)
                 .frame(minWidth: 900, minHeight: 600)
                 .tint(Theme.accent)
                 .sheet(isPresented: settingsBinding, onDismiss: updatePresentation.settingsDidDismiss) {
-                    PreferencesView(controller: controller)
+                    PreferencesView(controller: controller, page: $settingsPage)
                 }
                 .background(NotificationWindowCapture())
                 .onAppear { notificationNavigation.openMainWindow = { openWindow(id: "main") } }
@@ -64,13 +71,12 @@ struct DailyDiskApplication: App {
                     await controller.refresh()
                     controller.softwareUpdater.checkAutomaticallyIfDue()
                 }
-                .onReceive(notificationNavigation.$reportID) { id in
-                    guard let id else { return }
-                    Task {
-                        await controller.openNotificationReport(id)
-                        section = .history
-                        notificationNavigation.reportID = nil
-                    }
+                .task(id: notificationNavigation.reportID) {
+                    guard let id = notificationNavigation.reportID else { return }
+                    let opened = await controller.openNotificationReport(id)
+                    guard !Task.isCancelled, notificationNavigation.reportID == id else { return }
+                    if opened { section = .history }
+                    notificationNavigation.reportID = nil
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
@@ -84,7 +90,7 @@ struct DailyDiskApplication: App {
         .defaultSize(width: 1100, height: 740)
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { updatePresentation.showsSettings = true }
+                Button("设置…") { openSettings(.general) }
                     .keyboardShortcut(",")
                     .disabled(updatePresentation.installing)
             }
@@ -102,32 +108,6 @@ struct DailyDiskApplication: App {
                 }
             }
         }
-    }
-}
-
-private struct PreferencesView: View {
-    @ObservedObject var controller: AppController
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("设置").font(.title3.weight(.semibold))
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            TabView {
-                SettingsView(controller: controller)
-                    .tabItem { Label("通用", systemImage: "gearshape") }
-                FullDiskAccessView(controller: controller)
-                    .tabItem { Label("磁盘权限", systemImage: "lock.shield") }
-                DiagnosticsView(controller: controller)
-                    .tabItem { Label("诊断", systemImage: "stethoscope") }
-            }
-        }
-        .frame(width: 720, height: 600)
     }
 }
 

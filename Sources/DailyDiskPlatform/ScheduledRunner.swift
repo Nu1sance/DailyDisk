@@ -76,7 +76,8 @@ public struct DailyDiskScheduledRunner: Sendable {
                     try await store.pruneRetiredGenerations()
                 },
                 spaceMaintenance: { tracker in
-                    try await store.maintainSpace(observer: tracker)
+                    let retention = await control.retentionForMaintenance(store: store)
+                    try await store.maintainSpace(detailRetention: retention, observer: tracker)
                 },
                 errorHandler: { event, error in
                     try? await logger?.log(

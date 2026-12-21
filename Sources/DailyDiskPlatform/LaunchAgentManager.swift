@@ -141,6 +141,12 @@ public actor LaunchAgentManager {
         try service.unregister()
     }
 
+    public func unregisterIfIdle(controlStore: RunControlStore) async throws {
+        guard try await !runtimeStatus().isRunning else { throw UpdatePreparationError.busy }
+        registrationRevision &+= 1
+        try await controlStore.unregisterIdleTask(service)
+    }
+
     public func runtimeStatus() async throws -> LaunchAgentRuntimeStatus {
         try await loadedRuntimeStatus()
             ?? LaunchAgentRuntimeStatus(

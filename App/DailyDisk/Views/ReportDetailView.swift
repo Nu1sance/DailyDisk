@@ -10,92 +10,82 @@ struct ReportDetailView: View {
     @State private var confirmDisclosure = false
     @State private var confirmExport = false
     @State private var showAllChanges = false
+    @State private var expiredDays: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private enum Destination { case growth, release }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                HStack(spacing: 8) {
-                    Text(report.generatedAt, format: .dateTime.year().month().day().hour().minute())
-                        .font(.callout)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(spacing: 8) {
+                        Text(report.generatedAt, format: .dateTime.year().month().day().weekday())
+                            .font(.title3.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(report.generatedAt, format: .dateTime.hour().minute())
+                            .monospacedDigit().foregroundStyle(.secondary)
+                        if let tag = report.tagLabel {
+                            Text(tag)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Theme.track, in: Capsule())
+                        }
+                    }
+                    ReportHeadline(
+                        report: report,
+                        previousDate: controller.previousReport(before: report)?.generatedAt,
+                        numberSize: 40
+                    )
+                    if !report.isBaseline {
+                        changeSummary(proxy)
+                        if showAllChanges && expiredDays == nil {
+                            ReportChangeDetailsView(controller: controller, report: report)
+                                .id(report.reportIdentity)
+                        }
+                        VStack(spacing: 0) {
+                            SectionHeader("增长来源")
+                            ChangeSourceList(
+                                ranking: report.largestGrowth, includesAncestorRollups: report.pathRanking == nil,
+                                direction: .growth,
+                                disclosePaths: controller.discloseReportPaths
+                            )
+                            .id(report.reportIdentity)
+                        }.id(Destination.growth)
+                        VStack(spacing: 0) {
+                            SectionHeader("释放空间")
+                            ChangeSourceList(
+                                ranking: report.largestShrinkage, includesAncestorRollups: report.pathRanking == nil,
+                                direction: .release,
+                                disclosePaths: controller.discloseReportPaths
+                            )
+                            .id(report.reportIdentity)
+                        }.id(Destination.release)
+                    }
+                    details
+                    Text("检查编号：\(report.runID.rawValue.uuidString)")
+                        .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
-                    if let tag = report.tagLabel {
-                        Text(tag)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(Theme.track, in: Capsule())
-                    }
+                        .textSelection(.enabled)
                 }
-                ReportHeadline(
-                    report: report,
-                    previousDate: controller.previousReport(before: report)?.generatedAt,
-                    numberSize: 40
-                )
-                if !report.isBaseline {
-                    if let ranking = report.pathRanking {
-                        Text(
-                            "占用增加 \(ranking.growthPathCount.formatted()) 条路径 · 减少 \(ranking.releasePathCount.formatted()) 条路径；下方各展示最多 5 项。"
-                        )
-                        .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("旧报告摘要尚未补全；可通过下方全部变化记录查看明细。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    VStack(spacing: 0) {
-                        SectionHeader("增长来源")
-                        ChangeSourceList(
-                            ranking: report.largestGrowth, includesAncestorRollups: report.pathRanking == nil,
-                            direction: .growth,
-                            disclosePaths: controller.discloseReportPaths
-                        )
-                        .id(report.reportIdentity)
-                    }
-                    VStack(spacing: 0) {
-                        SectionHeader("释放空间")
-                        ChangeSourceList(
-                            ranking: report.largestShrinkage, includesAncestorRollups: report.pathRanking == nil,
-                            direction: .release,
-                            disclosePaths: controller.discloseReportPaths
-                        )
-                        .id(report.reportIdentity)
-                    }
-                }
-                details
-                if !report.isBaseline {
-                    Button(showAllChanges ? "收起全部变化记录" : "查看全部变化记录") { showAllChanges.toggle() }
-                    if showAllChanges {
-                        ReportChangeDetailsView(controller: controller, report: report)
-                            .id("\(report.runID)-\(report.storageDomainID.rawValue)")
-                    }
-                }
-                Text("检查编号：\(report.runID.rawValue.uuidString)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                .padding(28)
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(28)
-            .frame(maxWidth: 820, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: controller.inspectionRevision) {
+            guard !report.isBaseline else { return }
+            // Expiry is irreversible. A transient read failure must not
+            // re-enable the ledger after an expiry marker has been seen.
+            if let days = try? await controller.expiredDetailDays(for: report), !Task.isCancelled {
+                expiredDays = days
+                showAllChanges = false
+            }
         }
         .task(id: report.runID) { await controller.didViewReport(report) }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    if controller.discloseReportPaths {
-                        controller.setReportPathDisclosure(false)
-                    } else {
-                        confirmDisclosure = true
-                    }
-                } label: {
-                    Label(
-                        controller.discloseReportPaths ? "路径已显示" : "路径已隐藏",
-                        systemImage: controller.discloseReportPaths ? "eye" : "eye.slash"
-                    )
-                }
-                .labelStyle(.titleAndIcon)
-                .accessibilityValue(controller.discloseReportPaths ? "路径已显示" : "路径已隐藏")
-                .accessibilityHint(controller.discloseReportPaths ? "点击隐藏详细路径" : "点击确认在浏览历史期间显示详细路径")
-                .help(controller.discloseReportPaths ? "隐藏详细路径" : "在浏览历史期间显示详细路径")
+                PathVisibilityButton(controller: controller) { confirmDisclosure = true }
                 Button {
                     confirmExport = true
                 } label: {
@@ -125,6 +115,40 @@ struct ReportDetailView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("JSON 包含可还原的完整相对路径。请只保存到你信任的位置。")
+        }
+    }
+
+    private func changeSummary(_ proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                if let ranking = report.pathRanking {
+                    Button("增长 \(ranking.growthPathCount.formatted()) 条") { reveal(.growth, in: proxy) }
+                        .buttonStyle(.link).help("定位到增长来源")
+                    Button("释放 \(ranking.releasePathCount.formatted()) 条") { reveal(.release, in: proxy) }
+                        .buttonStyle(.link).help("定位到释放空间")
+                } else {
+                    Text("旧版报告").foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if expiredDays == nil {
+                    Button(showAllChanges ? "收起全部变化记录" : "查看全部变化记录") { showAllChanges.toggle() }
+                        .controlSize(.small)
+                }
+            }
+            if let days = expiredDays {
+                Label("逐条明细已按 \(days) 天期限清理，摘要和已有排名仍保留。", systemImage: "clock.arrow.circlepath")
+                    .foregroundStyle(.secondary)
+            } else if report.pathRanking != nil {
+                Text("按净变化统计路径数，以下每组最多展示 5 项。").foregroundStyle(.secondary)
+            } else {
+                Text("旧报告摘要尚未补全，可在全部变化记录中查看明细。").foregroundStyle(.secondary)
+            }
+        }.font(.callout)
+    }
+
+    private func reveal(_ destination: Destination, in proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            proxy.scrollTo(destination, anchor: .top)
         }
     }
 
@@ -200,7 +224,8 @@ struct ReportDetailView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Text(
                             report.pathRanking == nil
-                                ? "旧版排名包含上级目录，不代表全部变化。" : "按路径自身的分配空间净变化排名，不混入上级目录汇总；不设大小门槛。JSON 导出保存报告摘要，全部记录请在下方分页查看。"
+                                ? "旧版排名包含上级目录，不代表全部变化。"
+                                : "按路径自身的分配空间净变化排名，单独汇总上级目录，不设大小门槛。JSON 导出保存报告摘要，保留期内的明细可在上方分页查看。"
                         )
                         .font(.caption).foregroundStyle(.secondary)
                         rankedList("增长", report.largestGrowth)
@@ -268,8 +293,8 @@ struct ReportDetailView: View {
                             PathDisclosureView(path: reversibleDisplayPath(value.path))
                                 .id("\(report.reportIdentity)-\(index)")
                         } else {
-                            Text("\(title)来源 \(index + 1) · 路径已隐藏")
-                                .font(.callout).lineLimit(2)
+                            Text("\(title)来源 \(index + 1)")
+                                .font(.callout).lineLimit(2).accessibilityValue("路径已隐藏")
                         }
                         Spacer(minLength: 12)
                         Text("分配 \(bytes(value.allocatedDelta)) · 逻辑 \(bytes(value.logicalDelta))")

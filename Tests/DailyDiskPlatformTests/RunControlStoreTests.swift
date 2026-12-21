@@ -1,4 +1,5 @@
 import DailyDiskCore
+import DailyDiskStore
 import Darwin
 import Foundation
 import Testing
@@ -549,4 +550,73 @@ func persistedOpaqueProgress() async throws {
     #expect(await control.channelError() == nil)
     try await control.requestCancellation(DailyDiskCancelRequest(requestID: request.requestID, createdAt: Date()))
     await #expect(throws: ScanProgressError.cancelled) { try await tracker.checkpoint() }
+}
+
+@Test(
+    "Detail retention is explicit on upgrade, durable on fresh installations and locked while work is pending",
+    arguments: [false, true])
+func detailRetentionPreference(upgrade: Bool) async throws {
+    let root = try controlRoot()
+    let parent = root.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let control = try RunControlStore(rootURL: root)
+    let store = try SQLiteInventoryStore(databaseURL: parent.appendingPathComponent("test.sqlite"))
+    try await store.prepare()
+    if upgrade {
+        let run = ScanRun(kind: .full, reason: .manual, status: .running, startedAt: Date())
+        try await store.begin(run: run)
+        try await store.interrupt(runID: run.id, finishedAt: Date())
+    }
+    #expect(await control.retentionForMaintenance(store: store) == (upgrade ? .forever : .thirtyDays))
+    #expect(try await control.detailRetention() == (upgrade ? nil : .thirtyDays))
+    for policy in DetailRetention.allCases {
+        try await control.setDetailRetention(policy)
+        let helper = try RunControlStore(rootURL: root)
+        #expect(await helper.retentionForMaintenance(store: store) == policy)
+        try await control.clearInactiveState()
+        #expect(try await helper.detailRetention() == policy)
+    }
+    let file = root.appendingPathComponent("detail-retention.json")
+    let data = try Data(contentsOf: file)
+    let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Int])
+    #expect(json == ["version": 1, "retention": 0])
+    let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+    #expect(attrs[.posixPermissions] as? Int == 0o600)
+    try await control.enqueue(DailyDiskRunRequest())
+    await #expect(throws: RunControlStoreError.runAlreadyActive) {
+        try await control.setDetailRetention(.sevenDays)
+    }
+    _ = try await control.claimPendingRequest()
+    await #expect(throws: RunControlStoreError.runAlreadyActive) {
+        try await control.setDetailRetention(.sevenDays)
+    }
+    #expect(await control.retentionForMaintenance(store: store) == .forever)
+}
+
+@Test(
+    "Malformed or substituted preferences never authorize new automatic deletion",
+    arguments: ["version", "days", "key", "symlink", "hardlink", "permissions", "truncated"])
+func detailRetentionDamagedControl(kind: String) async throws {
+    let root = try controlRoot()
+    let parent = root.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let control = try RunControlStore(rootURL: root)
+    let store = try SQLiteInventoryStore(databaseURL: parent.appendingPathComponent("test.sqlite"))
+    try await store.prepare()
+    let file = root.appendingPathComponent("detail-retention.json")
+    let other = parent.appendingPathComponent("other")
+    try await control.setDetailRetention(.sevenDays)
+    switch kind {
+    case "version": try Data(#"{"version":2,"retention":7}"#.utf8).write(to: file)
+    case "days": try Data(#"{"version":1,"retention":1}"#.utf8).write(to: file)
+    case "key": try Data(#"{"version":1,"retention":7,"extra":0}"#.utf8).write(to: file)
+    case "symlink":
+        try FileManager.default.moveItem(at: file, to: other)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+    case "hardlink": try FileManager.default.linkItem(at: file, to: other)
+    case "permissions": try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    default: try Data("{".utf8).write(to: file)
+    }
+    await #expect(throws: (any Error).self) { try await control.detailRetention() }
+    #expect(await control.retentionForMaintenance(store: store) == .forever)
 }

@@ -207,7 +207,7 @@ These synthetic checks do not replace the signed two-version Sparkle acceptance 
 
 App regressions cover once-per-local-day attempt persistence across offline restarts, local midnight, clock rollback, disabled/busy suppression, manual throttle bypass, exclusive probe/manual cycles, stale callback isolation, bounded newer-build hints, feed/build invalidation, hint retention on network errors, and clearing on a successful no-update check. Download consent tests cover the exact displayed target, changed targets, resumed installation and one-use consumption. The permission-prompt delegate must expose Sparkle's actual Objective-C selector. Tests use private UserDefaults suites and synthetic versions, without network requests or app replacement.
 
-Before publishing this feature, real signed two-version acceptance must confirm: a compatible newer release produces only the in-app button; offline/no-update probes leave Settings, Dock badges and notifications unchanged; disabling daily checks survives restart; clicking Download Update closes any checking window, shows download progress and reaches the existing install/relaunch flow; changed targets require confirmation; an active scan/startup/cancellation/save hides the Overview update button, idle restores it, Settings disables it, and cancelling a pre-extraction download restores the prior task preference. Include a continuously running app across midnight and a quit/reopen catch-up. Synthetic tests and notarization do not establish these UI/installation results. No new isolated-installation workflow is required.
+Before publishing this feature, real signed two-version acceptance must confirm: a compatible newer release produces only the in-app button; offline/no-update probes leave Settings, Dock badges and notifications unchanged; disabling daily checks survives restart; clicking Download Update closes any checking window, shows download progress and reaches the existing install/relaunch flow; changed targets require confirmation; an active scan/startup/cancellation/save disables the visible update button with a reason in Overview and Settings, idle restores it, and cancelling a pre-extraction download restores the prior task preference. Include a continuously running app across midnight and a quit/reopen catch-up. Synthetic tests and notarization do not establish these UI/installation results. No new isolated-installation workflow is required.
 
 ### Settings sheet / update termination regression
 
@@ -237,3 +237,35 @@ user, not root. The 6,000-record unchanged-subtree case forces bounded scratch
 spill and verifies zero inventory mutation rows, with a comparison against the
 previous delete/reinsert strategy. Its timings are a local regression signal,
 not a guarantee of whole-disk scan time or physical SSD writes.
+
+## Report summaries and detail retention
+
+Run the focused regressions and the separate synthetic million-change workload.
+
+```bash
+swift test --filter detailRetention
+DAILYDISK_RUN_STRESS=1 swift test --filter millionRecordDetailRetention
+```
+
+Exercise a populated schema 9 upgrade and an empty store. Check native and rebuilt rankings, raw byte paths, compact and legacy rows, transfers, signed accounting, all lifetimes, fractional cutoffs, clock reversal, newest report protection, domain checks, missing samples, recovery pins, failed summary validation and a low-space pause. Abort both the first and a later batch and verify the exact remaining count, expiry visibility, safe resumption and unmodified payload. Check concurrent page reads, duplicate publication and native VACUUM. The stress test expires 1,000,016 changes, preserves a separate run, verifies the database and reports elapsed cleanup time, reusable pages and final WAL bytes.
+
+Test the private preference on upgrade, fresh start, restart, reset, pending/active requests, malformed input, permissions and substituted links. With more than 30 synthetic reports, load older history and export a report after expiry. Confirm notification navigation resets disclosure. For interactive acceptance, check the shortening dialog, cancel it, then choose a finite lifetime on a disposable test profile. Confirm an expired report clearly explains the missing details while a genuinely empty filter still reports zero matches.
+
+### Graphite settings and report navigation
+
+Run the native list check separately on a Mac with a graphical session.
+
+```bash
+DAILYDISK_RUN_GUI_TESTS=1 swift test --filter historyListVisibility
+```
+
+The test uses an inactive offscreen window and 33 synthetic reports. It checks that the notification target is selected and fully visible before and after loading older history, then verifies two trend selections. This must work even when display animations are suspended. Check the short animated transition separately in an active window. The main suite also exercises invalid notifications, a complete scheduled run between GUI polls, release of a busy writer, helper shutdown, removal during commit and reset after an initially busy helper.
+
+On a disposable database, corrupt a report payload. A confirmed reset while a reader or writer holds a lease must leave the daily task enabled and the database intact. With both leases released, reset must succeed without decoding the report. A helper holding its work lease must also prevent reset even if there is no registration to remove.
+
+Verify a synthetic schema 9 database before and after the first helper migration. Before migration, check that the GUI leaves the file untouched, reports the pending upgrade and retains recent runs. Check divergent migration metadata and a malformed report payload separately. Both must produce visible diagnostic failures.
+
+- With synthetic reports in light and dark appearance, check the 900-point minimum window and the default width. Keep the first and last dates centered, all trend actions reachable, and the growth and release columns equal in width. Repeat with Reduce Motion and inspect keyboard focus and VoiceOver labels.
+- Open an older report, return to overview, and use **查看完整报告**. Verify the exact displayed run and domain, with paths hidden. Select two same-day reports and test growth/release jumps, page reset, disclosure revocation on leaving history and the expired-details notice.
+- Open **设置保留期限** on an upgraded fixture. Confirm that the storage page opens directly. Cancel a shorter period, confirm it, reopen and verify persistence. Check unavailable, zero and nonzero reusable storage. Cancel the compaction dialog and verify no request was submitted.
+- Test the five settings categories, including granted and denied permission states. Verify that database health stays neutral until requested, durations use the actual interval, and destructive actions require confirmation. Check the update dismissal barrier separately using a signed build.

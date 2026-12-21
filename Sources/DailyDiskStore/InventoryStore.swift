@@ -1260,10 +1260,6 @@ public actor SQLiteInventoryStore: InventoryStoring {
     public func commitReport(_ commit: ReportCommit) async throws {
         try database.transaction {
             try requireSucceededRun(commit.runID)
-            let storedChanges = try loadChanges(runID: commit.runID)
-            guard storedChanges == commit.changes else {
-                throw StoreInvariantError.reportBasisMismatch
-            }
             guard try contains(sample: commit.currentStorageSample, runID: commit.runID) else {
                 throw StoreInvariantError.reportBasisMismatch
             }
@@ -1288,6 +1284,11 @@ public actor SQLiteInventoryStore: InventoryStoring {
                 throw StoreInvariantError.reportBasisMismatch
             }
 
+            if try database.isExpiredPublication(commit.report) { return }
+            let storedChanges = try loadChanges(runID: commit.runID)
+            guard storedChanges == commit.changes else {
+                throw StoreInvariantError.reportBasisMismatch
+            }
             let payload = try encoder.encode(commit.report)
             let existing = try database.prepare(
                 "SELECT payload_json FROM daily_reports WHERE run_id = ? AND storage_domain_id = ?"

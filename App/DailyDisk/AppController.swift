@@ -70,15 +70,23 @@ final class AppController: ObservableObject {
         } catch { errorMessage = "无法更新报告已读状态。" }
     }
 
-    func openNotificationReport(_ id: UUID) async {
+    @discardableResult
+    func openNotificationReport(_ id: UUID) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        setReportPathDisclosure(false)
         do {
-            guard let report = try await inspectionService.report(runID: ScanRun.ID(id)) else {
+            let report = try await inspectionService.report(runID: ScanRun.ID(id))
+            guard !Task.isCancelled else { return false }
+            guard let report else {
                 errorMessage = "这份报告已不存在，可能已重置历史。"
-                return
+                return false
             }
-            setReportPathDisclosure(false)
-            selectReport(report)
-        } catch { errorMessage = "暂时无法读取这份报告，请稍后在历史中查看。" }
+            enterHistory(with: report)
+            return true
+        } catch {
+            if !Task.isCancelled { errorMessage = "暂时无法读取这份报告，请稍后在历史中查看。" }
+            return false
+        }
     }
 
     @Published private(set) var notificationState: NotificationAuthorizationState = .unknown
@@ -89,7 +97,10 @@ final class AppController: ObservableObject {
     @Published private(set) var reports: [DailyReport] = []
     @Published private(set) var selectedReport: DailyReport?
     @Published private(set) var discloseReportPaths = false
-    @Published private(set) var inspectionSnapshot: RuntimeInspectionSnapshot?
+    @Published private(set) var inspectionSnapshot: RuntimeInspectionSnapshot? {
+        didSet { inspectionRevision &+= 1 }
+    }
+    private(set) var inspectionRevision = 0
     @Published private(set) var scanState: AppScanState = .idle
     @Published private(set) var isRefreshing = false
     @Published private(set) var errorMessage: String?
@@ -175,6 +186,7 @@ final class AppController: ObservableObject {
         isRefreshing = true
         errorMessage = nil
         await refreshCompletionNotifications(force: true)
+        await refreshDetailRetention()
         await refreshUpdatePreparation()
         await refreshScanState()
         startProgressPolling()
@@ -182,9 +194,9 @@ final class AppController: ObservableObject {
         async let notifications = notificationManager.authorizationState()
         do {
             topology = try await volumeDiscovery.discoverInternalAPFSVolumes()
-            let inspection = try await inspectionService.loadSnapshot(verify: false)
+            let inspection = try await inspectionService.loadSnapshot(historyLimit: historyLimit, verify: false)
             inspectionSnapshot = inspection
-            applyReports(inspection.reports)
+            applyReports(from: inspection)
         } catch {
             errorMessage = "无法刷新 DailyDisk 状态。"
         }
@@ -201,12 +213,111 @@ final class AppController: ObservableObject {
         isRefreshing = false
     }
 
+    @Published private(set) var detailRetention: DetailRetention?
+    @Published private(set) var detailPreferenceError: String?
+    @Published private(set) var savingDetailRetention = false
+    @Published private(set) var detailPreferenceLoaded = false
+
+    private var detailPreferenceRevision = 0
+
+    var needsRetentionChoice: Bool {
+        detailPreferenceLoaded && detailRetention == nil && detailPreferenceError == nil && latestReport != nil
+    }
+
+    func refreshDetailRetention() async {
+        guard let controlStore else {
+            detailPreferenceError = "无法连接后台任务，暂时无法读取或修改保留期限。请重新打开应用。"
+            return
+        }
+        guard !savingDetailRetention else { return }
+        detailPreferenceRevision &+= 1
+        let revision = detailPreferenceRevision
+        do {
+            let value = try await controlStore.detailRetention()
+            var selection = value
+            if value == nil {
+                let url = inspectionService.databaseURL
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    selection = .newInstallation
+                } else if let runs = try? await SQLiteReportStore(databaseURL: url).recentRuns(limit: 1), runs.isEmpty {
+                    selection = .newInstallation
+                }
+            }
+            guard revision == detailPreferenceRevision else { return }
+            detailRetention = selection
+            detailPreferenceError = nil
+        } catch {
+            guard revision == detailPreferenceRevision else { return }
+            detailRetention = nil
+            detailPreferenceError = "无法读取保留期限，暂停新的自动清理。请重新选择保留期限。"
+        }
+        detailPreferenceLoaded = true
+    }
+
+    func saveDetailRetention(_ value: DetailRetention) async {
+        guard let controlStore, !savingDetailRetention else { return }
+        detailPreferenceRevision &+= 1
+        savingDetailRetention = true
+        defer { savingDetailRetention = false }
+        do {
+            try await controlStore.setDetailRetention(value)
+            detailRetention = value
+            detailPreferenceError = nil
+        } catch {
+            detailPreferenceError = "未能确认保留期限已保存。请等待检查结束后重新打开设置核对。"
+        }
+    }
+
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var canLoadOlderReports = false
+    private var historyLimit = 30
+
+    // A notification can target a report well past the loaded pages. Keep it
+    // separate so the next page still starts at the last contiguous row.
+    var additionalHistoryReport: DailyReport? {
+        guard let selectedReport,
+            !reports.contains(where: { $0.reportIdentity == selectedReport.reportIdentity })
+        else { return nil }
+        return selectedReport
+    }
+
+    func loadOlderReports() async {
+        guard !loadingHistory, canLoadOlderReports, let cursor = reports.last else { return }
+        loadingHistory = true
+        defer { loadingHistory = false }
+        let limit = 30
+        do {
+            let reader = try SQLiteReportStore(databaseURL: inspectionService.databaseURL)
+            let result = try await reader.recentReports(limit: limit + 1, before: cursor)
+            guard reports.last?.reportIdentity == cursor.reportIdentity else { return }
+            reports.append(contentsOf: result.prefix(limit))
+            historyLimit = max(historyLimit, reports.count)
+            canLoadOlderReports = result.count > limit
+        } catch {
+            errorMessage = "无法加载更早的报告，请稍后重试。"
+        }
+    }
+
     @Published private(set) var spaceUsage: DatabaseSpaceUsage?
+    @Published private(set) var loadingSpaceUsage = false
+    @Published private(set) var spaceUsageFailed = false
+    private var spaceUsageRevision = 0
 
     func refreshSpaceUsage() async {
+        spaceUsageRevision &+= 1
+        let revision = spaceUsageRevision
+        loadingSpaceUsage = true
         do {
-            spaceUsage = try await inspectionService.spaceUsage()
-        } catch { errorMessage = "暂时无法读取数据占用，请等待后台任务结束后重试。" }
+            let usage = try await inspectionService.spaceUsage()
+            guard revision == spaceUsageRevision else { return }
+            spaceUsage = usage
+            spaceUsageFailed = false
+        } catch {
+            guard revision == spaceUsageRevision else { return }
+            spaceUsage = nil
+            spaceUsageFailed = true
+        }
+        loadingSpaceUsage = false
     }
 
     func reclaimSpace() async {
@@ -378,8 +489,11 @@ final class AppController: ObservableObject {
                 scanState = .externalWriter
                 return
             }
+            // A scheduled run can start and finish between polls. With no
+            // outstanding work, its persisted terminal supersedes the old ID.
             if let progress,
                 trackedRequestID == nil || progress.requestID == trackedRequestID
+                    || (active == nil && pending == nil && progress.phase.isTerminal)
             {
                 trackedRequestID = progress.requestID
                 switch progress.phase {
@@ -411,9 +525,7 @@ final class AppController: ObservableObject {
                     if active != nil {
                         scanState = .finishing(progress)
                     } else {
-                        scanState =
-                            progress.errorCategory == .writerBusy
-                            ? .externalWriter : .failed(.scanFailed)
+                        scanState = progress.errorCategory == .writerBusy ? writerContentionState : .failed(.scanFailed)
                         applyMaintenanceError(progress.errorCategory)
                         await reloadInspectionAfterTerminal()
                     }
@@ -433,8 +545,7 @@ final class AppController: ObservableObject {
                     }
                 }
             } else if active == nil, pending == nil,
-                let summary = try await controlStore.latestSummary(),
-                trackedRequestID == nil || summary.requestID == trackedRequestID
+                let summary = try await controlStore.latestSummary()
             {
                 trackedRequestID = summary.requestID
                 switch summary.terminalState {
@@ -443,21 +554,32 @@ final class AppController: ObservableObject {
                 case .failed:
                     scanState = .failed(.scanFailed)
                     applyMaintenanceError(summary.errorCategory)
-                case .blockedByWriter: scanState = .externalWriter
+                case .blockedByWriter: scanState = writerContentionState
                 case .skippedNotDue: scanState = .idle
                 }
                 await reloadInspectionAfterTerminal()
             } else if case .externalWriter = scanState {
-                let inspection = try await inspectionService.loadSnapshot(historyLimit: 1, verify: false)
+                let inspection = try await inspectionService.loadSnapshot(historyLimit: historyLimit, verify: false)
                 inspectionSnapshot = inspection
                 if inspection.writerState?.leaseIsHeld != true {
-                    applyReports(inspection.reports)
+                    applyReports(inspection.reports, hasOlderReports: inspection.hasOlderReports)
                     scanState = .idle
                 }
             }
         } catch {
             recordControlFailure(error, stage: "observation")
         }
+    }
+
+    private var writerContentionState: AppScanState {
+        SQLiteReportStore.writerIsActive(databaseURL: inspectionService.databaseURL)
+            ? .externalWriter : .failed(.writerBusy)
+    }
+
+    /// Entry from outside History always starts a new, private viewing session.
+    func enterHistory(with report: DailyReport) {
+        setReportPathDisclosure(false)
+        selectReport(report)
     }
 
     func selectReport(_ report: DailyReport) {
@@ -475,6 +597,10 @@ final class AppController: ObservableObject {
                 }
             }
         }
+    }
+
+    func expiredDetailDays(for report: DailyReport) async throws -> Int? {
+        try await inspectionService.expiredDetailDays(for: report)
     }
 
     func reportChangePage(_ report: DailyReport, afterSequence: Int64, filter: ReportChangeFilter) async throws
@@ -625,34 +751,31 @@ final class AppController: ObservableObject {
 
     func uninstallDailyRun() async {
         guard await allowNormalWork() else { return }
+        guard let controlStore, !scanState.isActive, !isSubmittingScanRequest,
+            helperRuntimeStatus?.isRunning != true
+        else {
+            errorMessage = "无法安全移除每日任务，请确认后台任务已结束后重试。"
+            return
+        }
         do {
-            try await launchAgentManager.unregister()
+            try await launchAgentManager.unregisterIfIdle(controlStore: controlStore)
             launchAgentStatus = await launchAgentManager.status()
+            errorMessage = nil
             actionMessage = "每日任务已移除。"
+        } catch UpdatePreparationError.busy {
+            errorMessage = "后台任务尚未结束，请稍后再移除每日任务。"
         } catch {
             errorMessage = "移除每日任务失败。"
         }
     }
 
     func stopCurrentHelper() async {
+        guard let progress = scanState.progress, progress.phase.allowsCancellation, let controlStore else {
+            errorMessage = "当前没有可安全停止的检查，请等待后台任务完成。"
+            return
+        }
         do {
-            if let progress = scanState.progress {
-                guard progress.phase.allowsCancellation, let controlStore else {
-                    errorMessage = "当前正在原子提交或生成报告，不能强制停止。"
-                    return
-                }
-                try await launchAgentManager.requestStop(
-                    requestID: progress.requestID,
-                    controlStore: controlStore
-                )
-            } else {
-                let snapshot = try await inspectionService.loadSnapshot(historyLimit: 1, verify: false)
-                guard snapshot.writerState?.leaseIsHeld != true else {
-                    errorMessage = "无法确认外部任务是否已进入提交阶段，未执行强制停止。"
-                    return
-                }
-                try await launchAgentManager.terminateHelper()
-            }
+            try await launchAgentManager.requestStop(requestID: progress.requestID, controlStore: controlStore)
             actionMessage = "已请求停止后台任务。"
             helperRuntimeStatus = try? await launchAgentManager.runtimeStatus()
         } catch {
@@ -663,11 +786,11 @@ final class AppController: ObservableObject {
     @Published private(set) var isVerifying = false
 
     func verifyDatabase() async {
-        guard !isVerifying else { return }
+        guard !isVerifying, !scanState.isActive else { return }
         isVerifying = true
         defer { isVerifying = false }
         do {
-            inspectionSnapshot = try await inspectionService.loadSnapshot()
+            inspectionSnapshot = try await inspectionService.loadSnapshot(verify: true)
         } catch {
             errorMessage = "无法完成数据库检查。请先运行一次磁盘检查以恢复未完成的写入，再重试。"
         }
@@ -676,7 +799,14 @@ final class AppController: ObservableObject {
     func copySanitizedDiagnostics() async {
         var text: String
         do {
-            text = try await inspectionService.sanitizedDiagnostics()
+            // Copy only the displayed diagnostics. Verification can read many
+            // gigabytes and must remain an explicit, separate operation.
+            if let inspectionSnapshot {
+                text = inspectionService.sanitizedDiagnostics(from: inspectionSnapshot)
+            } else {
+                let snapshot = try await inspectionService.loadSnapshot(historyLimit: 10, verify: false)
+                text = inspectionService.sanitizedDiagnostics(from: snapshot)
+            }
         } catch {
             text = "DailyDisk \(DailyDiskProduct.version)\ndatabase inspection: unavailable"
         }
@@ -719,7 +849,8 @@ final class AppController: ObservableObject {
 
     func resetHistory() async {
         guard await allowNormalWork() else { return }
-        guard !scanState.isActive else {
+        actionMessage = nil
+        guard !scanState.isActive, !isSubmittingScanRequest, !isVerifying else {
             errorMessage = "请先等待或停止当前扫描。"
             return
         }
@@ -728,39 +859,38 @@ final class AppController: ObservableObject {
                 throw DailyDiskDataResetError.unsafeRoot
             }
             launchAgentStatus = await launchAgentManager.status()
+            // Exclude both readers and writers before changing registration.
+            // An explicit reset must not depend on decoding the damaged data.
+            let resetLease = try DatabaseResetLease(databaseURL: inspectionService.databaseURL)
             if launchAgentStatus == .enabled || launchAgentStatus == .requiresApproval {
-                try await launchAgentManager.unregister()
+                try await launchAgentManager.unregisterIfIdle(controlStore: controlStore)
                 launchAgentStatus = await launchAgentManager.status()
             }
             guard launchAgentStatus == .notRegistered else {
                 throw LaunchAgentManagerError.serviceUnavailable(launchAgentStatus)
             }
-            var runtime = try await launchAgentManager.runtimeStatus()
-            if runtime.isRunning {
-                try await launchAgentManager.terminateHelper()
-                repeat {
-                    try await Task.sleep(for: .milliseconds(100))
-                    runtime = try await launchAgentManager.runtimeStatus()
-                } while runtime.isRunning
-            }
+            let runtime = try await launchAgentManager.runtimeStatus()
+            guard !runtime.isRunning else { throw UpdatePreparationError.busy }
             helperRuntimeStatus = runtime
-            let snapshot = try await inspectionService.loadSnapshot(historyLimit: 1, verify: false)
-            guard snapshot.writerState?.leaseIsHeld != true else {
-                scanState = .externalWriter
-                errorMessage = "另一个写入任务仍在运行。"
-                return
-            }
-            let resetLease = try DatabaseResetLease(
-                databaseURL: inspectionService.databaseURL
-            )
-            try await controlStore.clearInactiveState()
-            try dataResetter.reset(holding: resetLease)
+            try await controlStore.resetHistory(using: dataResetter, holding: resetLease)
             inspectionSnapshot = nil
+            setReportPathDisclosure(false)
             applyReports([])
+            spaceUsageRevision &+= 1
+            spaceUsage = nil
+            loadingSpaceUsage = false
+            spaceUsageFailed = false
             trackedRequestID = nil
+            loadedTerminalRequestID = nil
+            errorMessage = nil
             scanState = .idle
+            await refreshDetailRetention()
             await refreshCompletionNotifications(force: true)
             actionMessage = "历史、基线和本地报告已重置。"
+        } catch UpdatePreparationError.busy {
+            errorMessage = "后台任务或更新尚未结束，未重置历史。请稍后重试。"
+        } catch let error as SQLiteStoreError where error.code == EWOULDBLOCK {
+            errorMessage = "数据库正在使用中，未重置历史。请稍后重试。"
         } catch {
             errorMessage = "安全重置未完成。"
         }
@@ -804,9 +934,10 @@ final class AppController: ObservableObject {
     private func reloadInspectionAfterTerminal() async {
         guard trackedRequestID != loadedTerminalRequestID || inspectionSnapshot == nil else { return }
         do {
-            let snapshot = try await inspectionService.loadSnapshot(verify: false)
+            let snapshot = try await inspectionService.loadSnapshot(historyLimit: historyLimit, verify: false)
+            await refreshDetailRetention()
             inspectionSnapshot = snapshot
-            applyReports(snapshot.reports)
+            applyReports(from: snapshot)
             if snapshot.writerState?.leaseIsHeld != true {
                 loadedTerminalRequestID = trackedRequestID
             }
@@ -815,7 +946,16 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func applyReports(_ values: [DailyReport]) {
+    private func applyReports(from snapshot: RuntimeInspectionSnapshot) {
+        // While the helper is migrating tables, a lightweight read can return
+        // a temporary empty snapshot. It must not invalidate the selection.
+        guard !snapshot.reports.isEmpty || snapshot.health != .waitingForWriter else { return }
+        applyReports(snapshot.reports, hasOlderReports: snapshot.hasOlderReports)
+    }
+
+    private func applyReports(_ values: [DailyReport], hasOlderReports: Bool = false) {
+        if values.isEmpty { historyLimit = 30 }
+        canLoadOlderReports = hasOlderReports
         reports = values
         latestReport = values.first
         if let selectedReport,
@@ -826,7 +966,7 @@ final class AppController: ObservableObject {
         {
             self.selectedReport =
                 refreshed.pathRanking == nil && selectedReport.pathRanking != nil ? selectedReport : refreshed
-        } else {
+        } else if selectedReport == nil || !hasOlderReports {
             selectedReport = values.first
         }
     }

@@ -1,9 +1,9 @@
 import DailyDiskCore
-import DailyDiskStore
 import Foundation
 import Testing
 
 @testable import DailyDiskApp
+@testable import DailyDiskStore
 
 private func inspectionDatabaseURL() -> URL {
     FileManager.default.temporaryDirectory
@@ -58,7 +58,11 @@ func healthyInspectionAndSanitization() async throws {
         return
     }
     #expect(verification.isHealthy)
-    let diagnostics = try await service.sanitizedDiagnostics()
+    let overview = try await service.loadSnapshot(verify: false)
+    let lightweight = service.sanitizedDiagnostics(from: overview)
+    #expect(lightweight.contains("database: not verified"))
+    #expect(!lightweight.contains("database healthy") && !lightweight.contains("table "))
+    let diagnostics = service.sanitizedDiagnostics(from: snapshot)
     #expect(!diagnostics.contains(url.deletingLastPathComponent().path))
     #expect(diagnostics.contains("database healthy: true"))
 }
@@ -116,4 +120,70 @@ func lightweightOverviewInspection() async throws {
     let idle = try await service.loadSnapshot(verify: false)
     #expect(idle.health == .notChecked)
     #expect(idle.diagnostics == nil)
+}
+
+@Test(
+    "Before the first upgraded helper run, distinguish pending migration from divergent schema metadata",
+    arguments: [false, true])
+func upgradeBeforeFirstHelper(divergent: Bool) async throws {
+    let url = inspectionDatabaseURL()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    do {
+        let lease = try ProcessLease(databaseURL: url)
+        defer { withExtendedLifetime(lease) {} }
+        let db = try SQLiteDatabase(url: url)
+        try DatabaseMigrator.migrate(db, targetVersion: 9)
+        try db.execute(
+            """
+            INSERT INTO scan_runs(id,kind,reason,status,started_at,finished_at)
+            VALUES('\(UUID().uuidString)','full','dailySchedule','succeeded',1,2);
+            """)
+        if divergent {
+            try db.execute("UPDATE schema_metadata SET name='unexpected' WHERE version=9")
+        }
+    }
+    let service = RuntimeInspectionService(databaseURL: url)
+    let before = try Data(contentsOf: url)
+    let snapshot = try await service.loadSnapshot(verify: true)
+    let text = service.sanitizedDiagnostics(from: snapshot)
+    #expect(text.contains("schema: 9/\(DailyDiskSchema.currentVersion)"))
+    #expect(snapshot.recentRuns.count == 1)
+    #expect(text.contains("database: migration pending") == !divergent)
+    #expect(text.contains("database healthy: false") == divergent)
+    #expect(try Data(contentsOf: url) == before)
+    guard !divergent else { return }
+    var helper: SQLiteInventoryStore? = try SQLiteInventoryStore(databaseURL: url)
+    try await helper?.prepare()
+    helper = nil
+    let after = try await service.loadSnapshot(verify: true)
+    #expect(service.sanitizedDiagnostics(from: after).contains("database healthy: true"))
+}
+
+@Test("A damaged report cannot suppress its own explicit verification result")
+func invalidPayloadInspection() async throws {
+    let url = inspectionDatabaseURL()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    do {
+        let lease = try ProcessLease(databaseURL: url)
+        defer { withExtendedLifetime(lease) {} }
+        let db = try SQLiteDatabase(url: url)
+        try DatabaseMigrator.migrate(db)
+        let id = UUID().uuidString
+        try db.execute(
+            """
+            INSERT INTO storage_domains VALUES('test','test','Test',1);
+            INSERT INTO scan_runs(id,kind,reason,status,started_at,finished_at)
+            VALUES('\(id)','full','dailySchedule','succeeded',1,2);
+            INSERT INTO daily_reports VALUES('\(id)','test',2,0,0,0,0,0,0,x'7b',0,2);
+            """)
+    }
+    let service = RuntimeInspectionService(databaseURL: url)
+    let snapshot = try await service.loadSnapshot(verify: true)
+    guard case .verified(let verification) = snapshot.health else {
+        Issue.record("The damaged report must be counted")
+        return
+    }
+    #expect(!verification.isHealthy)
+    #expect(verification.reportPayloadViolationCount == 1)
+    #expect(service.sanitizedDiagnostics(from: snapshot).contains("report payload violations: 1"))
 }

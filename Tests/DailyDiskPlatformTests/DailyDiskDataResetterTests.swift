@@ -39,8 +39,17 @@ func safeDataReset() async throws {
     #expect(throws: (any Error).self) {
         _ = try SQLiteInventoryStore(databaseURL: databaseURL)
     }
-    try await control.clearInactiveState()
-    try DailyDiskDataResetter(testDataRootURL: root).reset(holding: lease)
+    let resetter = DailyDiskDataResetter(testDataRootURL: root)
+    do {
+        let helper = try #require(try await control.acquireHelperUpdateLease())
+        defer { withExtendedLifetime(helper) {} }
+        await #expect(throws: UpdatePreparationError.busy) {
+            try await control.resetHistory(using: resetter, holding: lease)
+        }
+        #expect(FileManager.default.fileExists(atPath: databaseURL.path))
+        #expect(try await control.latestProgress() != nil)
+    }
+    try await control.resetHistory(using: resetter, holding: lease)
     _ = lease
 
     #expect(FileManager.default.fileExists(atPath: root.path))
@@ -48,6 +57,7 @@ func safeDataReset() async throws {
     #expect(!FileManager.default.fileExists(atPath: databaseURL.path))
     #expect(!FileManager.default.fileExists(atPath: reports.path))
     #expect(FileManager.default.fileExists(atPath: sibling.path))
+    #expect(try await control.latestProgress() == nil)
 }
 
 @Test("Safe reset rejects symlink and non-DailyDisk roots")

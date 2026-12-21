@@ -93,3 +93,7 @@ extension DailyReport {
     /// Only the opening baseline is tagged; ordinary runs stay untagged.
     var tagLabel: String? { isBaseline ? "基线" : nil }
 }
+
+func storageBytes(_ value: Int64) -> String {
+    value == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+}

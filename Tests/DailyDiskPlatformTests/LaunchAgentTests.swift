@@ -91,6 +91,45 @@ func launchAgentPlist() throws {
     #expect(value["RunAtLoad"] as? Bool == true)
 }
 
+@Test("Removing a daily task rechecks launchd, helper leases, update state and queued work")
+func launchAgentIdleRemoval() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let control = try RunControlStore(rootURL: root)
+    let service = FakeRegistrationService(status: .enabled)
+    let manager = LaunchAgentManager(
+        service: service, bundleURL: URL(fileURLWithPath: "/Applications/DailyDisk.app"),
+        processRunner: LaunchctlProbe(responses: [launchctlResult("state = running\npid = 12345\n")]), userID: 501)
+    await #expect(throws: UpdatePreparationError.busy) {
+        try await manager.unregisterIfIdle(controlStore: control)
+    }
+    do {
+        let helper = try #require(try await control.acquireHelperUpdateLease())
+        defer { withExtendedLifetime(helper) {} }
+        await #expect(throws: UpdatePreparationError.busy) {
+            try await manager.unregisterIfIdle(controlStore: control)
+        }
+    }
+    #expect(service.unregisterCount == 0)
+    try await manager.unregisterIfIdle(controlStore: control)
+    #expect(service.unregisterCount == 1)
+    try await manager.register()
+    try await control.enqueue(DailyDiskRunRequest())
+    await #expect(throws: UpdatePreparationError.busy) {
+        try await manager.unregisterIfIdle(controlStore: control)
+    }
+    _ = try await control.claimPendingRequest()
+    await #expect(throws: UpdatePreparationError.busy) {
+        try await manager.unregisterIfIdle(controlStore: control)
+    }
+    let updating = try RunControlStore(rootURL: root.appendingPathComponent("updating"))
+    _ = try await updating.beginUpdatePreparation(restoreDailyTask: true)
+    await #expect(throws: UpdatePreparationError.busy) {
+        try await manager.unregisterIfIdle(controlStore: updating)
+    }
+    #expect(service.unregisterCount == 1)
+}
+
 @Test("LaunchAgent start uses non-destructive kickstart and avoids duplicate launch")
 func launchAgentKickstart() async throws {
     let service = FakeRegistrationService(status: .enabled)

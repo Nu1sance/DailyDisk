@@ -1,4 +1,5 @@
 import DailyDiskCore
+import DailyDiskStore
 import Darwin
 import Foundation
 
@@ -21,6 +22,7 @@ public actor RunControlStore: ScanProgressReporting, ScanCancellationChecking, S
         case lock = ".control.lock"
         case update = "update-preparation.json"
         case notifications = "notifications.json"
+        case detailRetention = "detail-retention.json"
     }
 
     private let rootURL: URL
@@ -76,6 +78,62 @@ public actor RunControlStore: ScanProgressReporting, ScanCancellationChecking, S
 
     deinit {
         close(lockFileDescriptor)
+    }
+
+    private struct DetailPreference: Codable {
+        let version: Int
+        let retention: DetailRetention
+    }
+
+    private func readDetailRetention() throws -> DetailRetention? {
+        var info = Darwin.stat()
+        guard lstat(url(for: .detailRetention).path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw RunControlStoreError.posix(code: errno)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw RunControlStoreError.unsafeControlFile }
+        let value = try read(DetailPreference.self, from: .detailRetention, allowedKeys: ["version", "retention"])
+        guard value.version == 1 else { throw RunControlStoreError.unexpectedJSONShape }
+        return value.retention
+    }
+
+    private func writeDetailRetention(_ value: DetailRetention) throws {
+        try write(
+            DetailPreference(version: 1, retention: value), to: .detailRetention,
+            allowedKeys: ["version", "retention"])
+    }
+
+    public func detailRetention() throws -> DetailRetention? {
+        try withLock {
+            try validateRoot()
+            return try readDetailRetention()
+        }
+    }
+
+    public func setDetailRetention(_ value: DetailRetention) throws {
+        try withLock {
+            try validateRoot()
+            guard !fileExists(.active), !fileExists(.pending) else { throw RunControlStoreError.runAlreadyActive }
+            try writeDetailRetention(value)
+        }
+    }
+
+    /// Called by the claimed helper, never by a background GUI refresh.
+    /// Missing preferences on an existing database and unreadable preferences
+    /// are both non-destructive. A new default must be durable before use.
+    func retentionForMaintenance(store: SQLiteInventoryStore) async -> DetailRetention {
+        do {
+            let existing = try await store.hasScanHistory()
+            return try withLock {
+                try validateRoot()
+                if let value = try readDetailRetention() { return value }
+                if existing { return .forever }
+                try writeDetailRetention(.newInstallation)
+                return .newInstallation
+            }
+        } catch {
+            return .forever
+        }
     }
 
     private static let notificationKeys: Set<String> = [
@@ -187,6 +245,24 @@ public actor RunControlStore: ScanProgressReporting, ScanCancellationChecking, S
             try validateRoot()
             guard try readUpdate() == nil else { return nil }
             return try UpdateWorkLease(url: rootURL.appendingPathComponent(".update-work.lock"), exclusive: false)
+        }
+    }
+
+    // The GUI's last progress sample can be stale. Serialize registration
+    // removal with new requests and exclude a helper even before its first
+    // progress write. No persistent update marker is needed for this action.
+    func unregisterIdleTask(_ service: any LaunchAgentRegistrationServicing) throws {
+        try withIdleTask { try service.unregister() }
+    }
+
+    private func withIdleTask(_ body: () throws -> Void) throws {
+        try withLock {
+            try validateRoot()
+            guard try readUpdate() == nil, !fileExists(.active), !fileExists(.pending) else {
+                throw UpdatePreparationError.busy
+            }
+            let lease = try UpdateWorkLease(url: rootURL.appendingPathComponent(".update-work.lock"), exclusive: true)
+            try withExtendedLifetime(lease) { try body() }
         }
     }
 
@@ -761,25 +837,38 @@ public actor RunControlStore: ScanProgressReporting, ScanCancellationChecking, S
         }
     }
 
+    public func resetHistory(using resetter: DailyDiskDataResetter, holding lease: DatabaseResetLease) throws {
+        // Recheck even if there was no registration to remove. Requests and
+        // updates cannot start between clearing Control and replacing the root.
+        try withIdleTask {
+            try clearInactiveStateLocked()
+            try resetter.reset(holding: lease)
+        }
+    }
+
     public func clearInactiveState() async throws {
         try withLock {
             try validateRoot()
             guard !fileExists(.active), !fileExists(.pending) else {
                 throw RunControlStoreError.runAlreadyActive
             }
-            var notifications = try readNotifications()
-            notifications.known = []
-            notifications.unread = []
-            notifications.read = []
-            notifications.pending = []
-            notifications.lastDelivery = .none
-            try write(notifications, to: .notifications, allowedKeys: Self.notificationKeys)
-            try removeIfPresent(.progress)
-            try removeIfPresent(.summary)
-            try removeIfPresent(.runBinding)
-            try removeIfPresent(.cancellation)
-            try syncDirectory()
+            try clearInactiveStateLocked()
         }
+    }
+
+    private func clearInactiveStateLocked() throws {
+        var notifications = try readNotifications()
+        notifications.known = []
+        notifications.unread = []
+        notifications.read = []
+        notifications.pending = []
+        notifications.lastDelivery = .none
+        try write(notifications, to: .notifications, allowedKeys: Self.notificationKeys)
+        try removeIfPresent(.progress)
+        try removeIfPresent(.summary)
+        try removeIfPresent(.runBinding)
+        try removeIfPresent(.cancellation)
+        try syncDirectory()
     }
 
     public func clearExpiredState(
